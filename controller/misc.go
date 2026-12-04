@@ -1,8 +1,10 @@
 package controller
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/url"
 	"strings"
@@ -228,7 +230,14 @@ func SendEmailVerification(c *gin.Context) {
 		common.ApiErrorT(c, "Email address is already in use")
 		return
 	}
-	code := common.GenerateVerificationCode(6)
+	// Six digits from crypto/rand: easy to type, and the wrong-guess limit in
+	// common.EmailVerificationMaxFailures makes up for the smaller space.
+	number, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	code := fmt.Sprintf("%06d", number.Int64())
 	common.RegisterVerificationCodeWithKey(email, code, common.EmailVerificationPurpose)
 	// The address may not belong to an account yet, so the mail follows the
 	// request language.

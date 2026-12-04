@@ -231,6 +231,7 @@ func Register(c *gin.Context) {
 	}
 	user.Username = strings.TrimSpace(user.Username)
 	user.Email = model.NormalizeEmail(user.Email)
+	user.VerificationCode = strings.TrimSpace(user.VerificationCode)
 	if user.Username == "" {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
@@ -269,6 +270,12 @@ func Register(c *gin.Context) {
 	}
 	if exist {
 		common.ApiErrorT(c, "Username already exists or has been deleted")
+		return
+	}
+	// The code is spent only after the checks above, so a taken username does
+	// not cost a new code, and only one request carrying it gets past here.
+	if common.EmailVerificationEnabled && !common.ConsumeCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose) {
+		common.ApiErrorT(c, "Verification code is incorrect or has expired")
 		return
 	}
 	affCode := user.AffCode // this code is the inviter's code, not the user's own code

@@ -10,14 +10,21 @@ import (
 )
 
 type verificationValue struct {
-	code string
-	time time.Time
+	code     string
+	time     time.Time
+	failures int
 }
 
 const (
 	EmailVerificationPurpose = "v"
 	PasswordResetPurpose     = "r"
 )
+
+// EmailVerificationMaxFailures is how many wrong guesses a sign-up code
+// survives: the guess that reaches it deletes the code, so a new one has to be
+// sent. Password reset tokens are long random values and have no such limit,
+// which would only let anyone who knows an address cancel its reset link.
+const EmailVerificationMaxFailures = 5
 
 var verificationMutex sync.Mutex
 var verificationMap map[string]verificationValue
@@ -48,12 +55,7 @@ func RegisterVerificationCodeWithKey(key string, code string, purpose string) {
 func VerifyCodeWithKey(key string, code string, purpose string) bool {
 	verificationMutex.Lock()
 	defer verificationMutex.Unlock()
-	value, okay := verificationMap[purpose+key]
-	now := time.Now()
-	if !okay || int(now.Sub(value.time).Seconds()) >= VerificationValidMinutes*60 {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(code), []byte(value.code)) == 1
+	return matchVerificationCode(key, code, purpose)
 }
 
 // ConsumeCodeWithKey atomically verifies and removes a single-use code so
@@ -61,20 +63,40 @@ func VerifyCodeWithKey(key string, code string, purpose string) bool {
 func ConsumeCodeWithKey(key string, code string, purpose string) bool {
 	verificationMutex.Lock()
 	defer verificationMutex.Unlock()
-	mapKey := purpose + key
-	value, okay := verificationMap[mapKey]
-	now := time.Now()
-	if !okay || int(now.Sub(value.time).Seconds()) >= VerificationValidMinutes*60 {
-		if okay {
-			delete(verificationMap, mapKey)
-		}
+	if !matchVerificationCode(key, code, purpose) {
 		return false
 	}
-	if subtle.ConstantTimeCompare([]byte(code), []byte(value.code)) != 1 {
+	delete(verificationMap, purpose+key)
+	return true
+}
+
+// matchVerificationCode compares code with the live code for key in constant
+// time. An expired code is deleted, and a wrong guess at a sign-up code counts
+// toward EmailVerificationMaxFailures. The caller must hold verificationMutex.
+func matchVerificationCode(key string, code string, purpose string) bool {
+	mapKey := purpose + key
+	value, okay := verificationMap[mapKey]
+	if !okay {
+		return false
+	}
+	if int(time.Since(value.time).Seconds()) >= VerificationValidMinutes*60 {
+		delete(verificationMap, mapKey)
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(code), []byte(value.code)) == 1 {
+		return true
+	}
+	if purpose != EmailVerificationPurpose {
+		return false
+	}
+	value.failures++
+	if value.failures < EmailVerificationMaxFailures {
+		verificationMap[mapKey] = value
 		return false
 	}
 	delete(verificationMap, mapKey)
-	return true
+	SysLog(LogText("email verification code for %s cancelled after %d wrong attempts", key, value.failures))
+	return false
 }
 
 func DeleteKey(key string, purpose string) {
