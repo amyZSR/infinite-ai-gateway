@@ -146,6 +146,19 @@ test.each([undefined, 429, 500])(
   }
 )
 
+test('the full error page sends issue reports to support by email', async () => {
+  const router = createTestRouter(new Error('Render failed'))
+  render(<RouterProvider router={router} />)
+  await screen.findByText('Current page')
+  await act(() => router.navigate({ to: '/wallet' }))
+  expect(
+    await screen.findByText('If this keeps happening, please contact support.')
+  ).toBeVisible()
+  const report = screen.getByText('Report an issue').closest('a')
+  expect(report).toHaveAttribute('href', 'mailto:support@untoken.cc')
+  expect(report).not.toHaveAttribute('target')
+})
+
 test('a chunk failure with blocked session storage shows the error without risking a reload loop', async () => {
   vi.stubGlobal('sessionStorage', {
     getItem: () => null,
