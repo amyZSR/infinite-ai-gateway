@@ -2,7 +2,7 @@
 
 This repository is untoken, a modified version of new-api (https://github.com/QuantumNous/new-api), Copyright (c) QuantumNous and contributors, licensed under the GNU Affero General Public License v3.0 with the additional terms in [NOTICE](NOTICE).
 
-As required by AGPLv3 section 7(c), the changes made in this fork are listed below. In the backend (Go code), only the sign-up email code is changed.
+As required by AGPLv3 section 7(c), the changes made in this fork are listed below. In the backend (Go code), the sign-up email code, the default site name, the type of the gateway's own errors and two response headers are changed.
 
 | File | Change | Since |
 |---|---|---|
@@ -14,9 +14,18 @@ As required by AGPLv3 section 7(c), the changes made in this fork are listed bel
 | `common/verification.go` | The fifth wrong guess at a sign-up email code deletes it, so a new code has to be sent; checking and spending a code share one constant-time comparison. Password reset tokens have no such limit | `v1.0.0-rc.52-brand.2` |
 | `controller/user.go` | Sign-up spends the email code right before the account is created, so a code works only once; spaces around a pasted code are ignored | `v1.0.0-rc.52-brand.2` |
 | `controller/register_verification_code_test.go` | New file: tests for the sign-up email code | `v1.0.0-rc.52-brand.2` |
+| `web/index.html` | The page title and description are untoken's, so the browser tab, link previews and search results show them before the console has loaded | `v1.0.0-rc.52-brand.3` |
+| `web/public/favicon.ico` | The untoken icon replaces the new-api icon | `v1.0.0-rc.52-brand.3` |
+| `web/src/lib/constants.ts` | The default site name and logo, shown until the site settings have loaded, are untoken's | `v1.0.0-rc.52-brand.3` |
+| `web/src/components/layout/components/system-brand.tsx`, `web/src/components/layout/components/footer.tsx` | The site name and logo fall back to the defaults in `constants.ts` instead of their own copies of the new-api name and logo | `v1.0.0-rc.52-brand.3` |
+| `web/src/features/errors/general-error.tsx` and its test | The error page's Report an issue button emails untoken support instead of opening the new-api issue tracker | `v1.0.0-rc.52-brand.3` |
+| `web/src/i18n/locales/*.json` | The error page's text points to support, in all seven languages; the Chinese text for editing an API key no longer says New API | `v1.0.0-rc.52-brand.3` |
+| `relaykit/types/error.go`, `controller/billing.go`, `controller/plugin_protocol.go`, `controller/plugin_protocol_image.go`, `controller/relay.go`, `middleware/utils.go`, `service/error.go`, and two tests in `middleware/` | Errors raised by the gateway itself have the type `gateway_error` instead of `new_api_error` | `v1.0.0-rc.52-brand.3` |
+| `common/constants.go` | The default site name, used until the site settings are saved, is untoken; the response header with the request id is `X-Request-Id` instead of `X-Oneapi-Request-Id` | `v1.0.0-rc.52-brand.3` |
+| `middleware/cors.go` | Responses no longer carry the `X-New-Api-Version` header | `v1.0.0-rc.52-brand.3` |
 | `MODIFICATIONS.md` | This file | `v1.0.0-rc.51-brand.1` |
 | `.github/workflows/brand-sync.yml` | New file: moves the brand commits onto each upstream release, then builds, tests and publishes the image. The workflows inherited from upstream are kept unchanged but disabled in this repository | `v1.0.0-rc.51-brand.1` |
 
-The attribution required by NOTICE is kept unchanged: "Frontend design and development by New API contributors." and the link to the original project. The new-api logo and name in the source are unchanged; the untoken name and logo are shown through the site settings.
+The attribution required by NOTICE is kept unchanged: "Frontend design and development by New API contributors." and the link to the original project. The default About page also keeps the new-api name and link. Elsewhere, the untoken name and logo come from the site settings and from the defaults listed above.
 
 The source of each published image is the git tag of the same name in this repository: `<upstream version>-brand.<n>`.
