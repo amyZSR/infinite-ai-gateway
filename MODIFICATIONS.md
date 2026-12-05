@@ -2,7 +2,7 @@
 
 This repository is untoken, a modified version of new-api (https://github.com/QuantumNous/new-api), Copyright (c) QuantumNous and contributors, licensed under the GNU Affero General Public License v3.0 with the additional terms in [NOTICE](NOTICE).
 
-As required by AGPLv3 section 7(c), the changes made in this fork are listed below. In the backend (Go code), the sign-up email code, the default site name, the type of the gateway's own errors and two response headers are changed.
+As required by AGPLv3 section 7(c), the changes made in this fork are listed below. In the backend (Go code), the sign-up email code, the default site name, the type of the gateway's own errors, two response headers and the redirect address of third-party sign-in are changed.
 
 | File | Change | Since |
 |---|---|---|
@@ -23,6 +23,8 @@ As required by AGPLv3 section 7(c), the changes made in this fork are listed bel
 | `relaykit/types/error.go`, `controller/billing.go`, `controller/plugin_protocol.go`, `controller/plugin_protocol_image.go`, `controller/relay.go`, `middleware/utils.go`, `service/error.go`, and two tests in `middleware/` | Errors raised by the gateway itself have the type `gateway_error` instead of `new_api_error` | `v1.0.0-rc.52-brand.3` |
 | `common/constants.go` | The default site name, used until the site settings are saved, is untoken; the response header with the request id is `X-Request-Id` instead of `X-Oneapi-Request-Id` | `v1.0.0-rc.52-brand.3` |
 | `middleware/cors.go` | Responses no longer carry the `X-New-Api-Version` header | `v1.0.0-rc.52-brand.3` |
+| `oauth/redirect.go`, `oauth/generic.go`, `oauth/oidc.go`, `oauth/discord.go` | Sign-in through a custom OAuth provider, OIDC or Discord exchanges the code with the origin the sign-in started on, when that origin is listed in the `OAUTH_REDIRECT_ORIGINS` environment variable (comma separated), so the console can be served on more than one host name. Any other request uses the server address, as before | `v1.0.0-rc.52-brand.4` |
+| `oauth/redirect_test.go` | New file: tests for the sign-in redirect address | `v1.0.0-rc.52-brand.4` |
 | `MODIFICATIONS.md` | This file | `v1.0.0-rc.51-brand.1` |
 | `.github/workflows/brand-sync.yml` | New file: moves the brand commits onto each upstream release, then builds, tests and publishes the image. The workflows inherited from upstream are kept unchanged but disabled in this repository | `v1.0.0-rc.51-brand.1` |
 
