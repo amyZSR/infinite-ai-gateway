@@ -125,6 +125,7 @@ async function renderPage(path = '/security') {
         id: 1,
         name: 'Gitea',
         slug: 'gitea',
+        icon: '/brand/gitea.svg',
         client_id: 'test-client',
         authorization_endpoint: 'https://example.com/oauth/authorize',
         scopes: 'openid',
@@ -220,6 +221,18 @@ describe('security page migration', () => {
       'gap-2'
     )
     expect(screen.queryByText('Custom OAuth')).not.toBeInTheDocument()
+  })
+
+  it('a custom binding shows the icon image set for its provider', async () => {
+    await renderPage()
+    const bindings = await screen.findByRole('list', {
+      name: 'Account Bindings',
+    })
+    // Gitea is the only custom provider; built-in rows draw their icons inline.
+    expect(within(bindings).getByRole('presentation')).toHaveAttribute(
+      'src',
+      '/brand/gitea.svg'
+    )
   })
 
   it('the password action opens the existing dialog by keyboard and Escape closes it', async () => {
