@@ -2,7 +2,7 @@
 
 This repository is untoken, a modified version of new-api (https://github.com/QuantumNous/new-api), Copyright (c) QuantumNous and contributors, licensed under the GNU Affero General Public License v3.0 with the additional terms in [NOTICE](NOTICE).
 
-As required by AGPLv3 section 7(c), the changes made in this fork are listed below. In the backend (Go code), the sign-up email code, the default site name, the type of the gateway's own errors, two response headers and the redirect address of third-party sign-in are changed.
+As required by AGPLv3 section 7(c), the changes made in this fork are listed below. In the backend (Go code), the sign-up email code, the default site name, the type of the gateway's own errors, two response headers, the redirect address of third-party sign-in and the name of Epay top-up orders are changed.
 
 | File | Change | Since |
 |---|---|---|
@@ -29,6 +29,7 @@ As required by AGPLv3 section 7(c), the changes made in this fork are listed bel
 | `web/src/features/auth/components/oauth-providers.tsx`, `web/src/features/security/components/account-bindings.tsx`, `web/src/features/users/components/dialogs/user-binding-dialog.tsx` | The sign-in and sign-up buttons and the account bindings show a custom provider's icon image next to its name, as they do for the built-in providers; the admin's user bindings dialog uses the shared component | `v1.0.0-rc.52-brand.5` |
 | `web/public/brand/google.svg` | New file: the Google "G" from Google's Sign in with Google branding assets, without the button around it, for the icon setting of a Google provider (`/brand/google.svg`) | `v1.0.0-rc.52-brand.5` |
 | `web/src/features/auth/components/__tests__/custom-oauth-icon.test.tsx`, `web/src/features/security/__tests__/page.test.tsx` | New test file for the icon on the sign-in buttons, and one more test for the icon in the account bindings | `v1.0.0-rc.52-brand.5` |
+| `controller/topup.go` | An Epay top-up order is named after what it sells, the site name followed by "API 调用额度" (API credit), instead of `TUC` and the amount: payment services that follow the Epay protocol ask for a name that says what is sold | `v1.0.0-rc.52-brand.6` |
 | `MODIFICATIONS.md` | This file | `v1.0.0-rc.51-brand.1` |
 | `.github/workflows/brand-sync.yml` | New file: moves the brand commits onto each upstream release, then builds, tests and publishes the image. The workflows inherited from upstream are kept unchanged but disabled in this repository | `v1.0.0-rc.51-brand.1` |
 
