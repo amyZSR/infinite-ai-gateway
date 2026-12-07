@@ -19,16 +19,18 @@ func SetRouter(router *gin.Engine, assets WebAssets) {
 	SetTaskPluginProtocolRouter(router)
 	SetVideoRouter(router)
 	SetTaskRouter(router)
-	pluginDispatcher := SetPluginRouter(router)
 	frontendBaseUrl := os.Getenv("FRONTEND_BASE_URL")
 	if common.IsMasterNode && frontendBaseUrl != "" {
 		frontendBaseUrl = ""
 		common.SysLog(common.LogText("FRONTEND_BASE_URL is ignored on master node"))
 	}
+	frontendBaseUrl = strings.TrimSuffix(frontendBaseUrl, "/")
+	// Before the plugin router, which records the host's routes when it starts.
+	SetDeepSeekModelsRouter(router, assets, frontendBaseUrl)
+	pluginDispatcher := SetPluginRouter(router)
 	if frontendBaseUrl == "" {
 		SetWebRouter(router, assets, pluginDispatcher)
 	} else {
-		frontendBaseUrl = strings.TrimSuffix(frontendBaseUrl, "/")
 		router.NoRoute(
 			pluginDispatcher,
 			middleware.RouteTag("web"),

@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -142,6 +143,67 @@ func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
 			// The relay looks for a Gemini channel serving the model; there is none.
 			assert.Equal(t, http.StatusNotFound, recorder.Code)
 			assert.Contains(t, recorder.Body.String(), `"code":"model_not_found"`)
+		})
+	}
+}
+
+func TestModelsPathGivesTheDeepSeekListOnlyToAPIKeysWhileTurnedOn(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, i18n.Init())
+	user := model.User{Username: "deepseek-models-user", Status: common.UserStatusEnabled, Group: "default", Quota: 100}
+	require.NoError(t, model.DB.Create(&user).Error)
+	require.NoError(t, model.DB.Create(&model.Token{UserId: user.Id, Key: "deepseekmodelskey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
+	original := *operation_setting.GetModelListSetting()
+	t.Cleanup(func() { *operation_setting.GetModelListSetting() = original })
+
+	console := []byte("<!doctype html><title>console</title>")
+	engine := gin.New()
+	SetDeepSeekModelsRouter(engine, WebAssets{IndexPage: console}, "")
+	redirecting := gin.New()
+	SetDeepSeekModelsRouter(redirecting, WebAssets{IndexPage: console}, "https://console.example.com")
+
+	for _, test := range []struct {
+		name         string
+		enabled      bool
+		engine       *gin.Engine
+		header       string
+		value        string
+		wantCode     int
+		wantList     bool
+		wantLocation string
+	}{
+		{name: "a browser gets the console page", enabled: true, engine: engine, wantCode: http.StatusOK},
+		{name: "an API key gets the console page while the list is off", engine: engine, header: "Authorization", value: "Bearer sk-deepseekmodelskey", wantCode: http.StatusOK},
+		{name: "a bearer API key gets the list", enabled: true, engine: engine, header: "Authorization", value: "Bearer sk-deepseekmodelskey", wantCode: http.StatusOK, wantList: true},
+		{name: "an x-api-key gets the list", enabled: true, engine: engine, header: "x-api-key", value: "sk-deepseekmodelskey", wantCode: http.StatusOK, wantList: true},
+		{name: "a wrong API key is refused", enabled: true, engine: engine, header: "Authorization", value: "Bearer sk-wrong", wantCode: http.StatusUnauthorized},
+		{name: "a browser is sent to the console's own address", enabled: true, engine: redirecting, wantCode: http.StatusMovedPermanently, wantLocation: "https://console.example.com/models"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			operation_setting.GetModelListSetting().DeepSeekNativeEnabled = test.enabled
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodGet, "/models", nil)
+			if test.header != "" {
+				request.Header.Set(test.header, test.value)
+			}
+
+			test.engine.ServeHTTP(recorder, request)
+
+			require.Equal(t, test.wantCode, recorder.Code)
+			switch {
+			case test.wantLocation != "":
+				assert.Equal(t, test.wantLocation, recorder.Header().Get("Location"))
+			case test.wantList:
+				var payload struct {
+					Object string `json:"object"`
+					Data   []any  `json:"data"`
+				}
+				require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+				assert.Equal(t, "list", payload.Object)
+				assert.NotNil(t, payload.Data)
+			case test.wantCode == http.StatusOK:
+				assert.Equal(t, string(console), recorder.Body.String())
+			}
 		})
 	}
 }

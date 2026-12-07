@@ -674,6 +674,197 @@ func TestListModelsTokenLimitUsesResolvedCustomAutoGroups(t *testing.T) {
 	require.Empty(t, anthropicResponse.LastID)
 }
 
+func withModelListSetting(t *testing.T, value operation_setting.ModelListSetting) {
+	t.Helper()
+	original := *operation_setting.GetModelListSetting()
+	*operation_setting.GetModelListSetting() = value
+	t.Cleanup(func() {
+		*operation_setting.GetModelListSetting() = original
+	})
+}
+
+func TestListModelsNamesShowTheGroupRatioRequestsAreChargedAt(t *testing.T) {
+	withSelfUseModeEnabled(t)
+	originalRatios := ratio_setting.GroupRatio2JSONString()
+	originalSpecialRatios := ratio_setting.GroupGroupRatio2JSONString()
+	originalUsableGroups := setting.UserUsableGroups2JSONString()
+	originalMax := setting.GetMaxTokenAutoGroups()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(originalRatios))
+		require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(originalSpecialRatios))
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(originalUsableGroups))
+		require.NoError(t, setting.UpdateMaxTokenAutoGroups(fmt.Sprintf("%d", originalMax)))
+	})
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":0.065,"cheap":0.02}`))
+	require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{"partner":{"vip":0.05}}`))
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"VIP","cheap":"Cheap"}`))
+	require.NoError(t, setting.UpdateMaxTokenAutoGroups("5"))
+
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "vip", Model: "zz-vip-only", ChannelId: 1, Enabled: true},
+		{Group: "vip", Model: "zz-shared", ChannelId: 1, Enabled: true},
+		{Group: "cheap", Model: "zz-shared", ChannelId: 2, Enabled: true},
+	}).Error)
+
+	for _, test := range []struct {
+		name       string
+		enabled    bool
+		userGroup  string
+		tokenGroup string
+		autoGroups []string
+		want       map[string]string
+	}{
+		{
+			name:       "names are left out while the setting is off",
+			userGroup:  "default",
+			tokenGroup: "vip",
+			want:       map[string]string{"zz-vip-only": "", "zz-shared": ""},
+		},
+		{
+			name:       "the token's group ratio",
+			enabled:    true,
+			userGroup:  "default",
+			tokenGroup: "vip",
+			want:       map[string]string{"zz-vip-only": "zz-vip-only · x0.065", "zz-shared": "zz-shared · x0.065"},
+		},
+		{
+			name:       "a special ratio for the user's group",
+			enabled:    true,
+			userGroup:  "partner",
+			tokenGroup: "vip",
+			want:       map[string]string{"zz-vip-only": "zz-vip-only · x0.05", "zz-shared": "zz-shared · x0.05"},
+		},
+		{
+			name:       "an auto token pays the first of its groups that serves the model",
+			enabled:    true,
+			userGroup:  "default",
+			tokenGroup: "auto",
+			autoGroups: []string{"cheap", "vip"},
+			want:       map[string]string{"zz-vip-only": "zz-vip-only · x0.065", "zz-shared": "zz-shared · x0.02"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			withModelListSetting(t, operation_setting.ModelListSetting{DisplayNameEnabled: test.enabled})
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			common.SetContextKey(ctx, constant.ContextKeyUserGroup, test.userGroup)
+			common.SetContextKey(ctx, constant.ContextKeyTokenGroup, test.tokenGroup)
+			if test.autoGroups != nil {
+				common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, test.autoGroups)
+			}
+
+			ListModels(ctx, constant.ChannelTypeOpenAI)
+
+			names := map[string]string{}
+			for _, item := range decodeListModelsPayload(t, recorder).Data {
+				names[item.Id] = item.Name
+			}
+			assert.Equal(t, test.want, names)
+		})
+	}
+}
+
+func TestDeepSeekModelListOffersAnthropicModelsWithTheirBadges(t *testing.T) {
+	withSelfUseModeEnabled(t)
+	originalRatios := ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(originalRatios))
+		model.InvalidatePricingCache()
+	})
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":0.065}`))
+
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.Create(&[]model.Channel{
+		{Id: 801, Type: constant.ChannelTypeAnthropic, Key: "claude-key", Status: common.ChannelStatusEnabled, Name: "claude", Group: "vip", Models: "zz-claude,zz-claude-plain"},
+		{Id: 802, Type: constant.ChannelTypeOpenRouter, Key: "router-key", Status: common.ChannelStatusEnabled, Name: "router", Group: "vip", Models: "zz-chat-only"},
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "vip", Model: "zz-claude", ChannelId: 801, Enabled: true},
+		{Group: "vip", Model: "zz-claude-plain", ChannelId: 801, Enabled: true},
+		{Group: "vip", Model: "zz-chat-only", ChannelId: 802, Enabled: true},
+	}).Error)
+	// The list refreshes the stale pricing cache that holds the endpoint types.
+	model.InvalidatePricingCache()
+	withModelListSetting(t, operation_setting.ModelListSetting{Badges: map[string]operation_setting.ModelListBadge{
+		"zz-claude":       {Text: map[string]any{"en": "Pro Only", "zh": "专业版"}, Tone: "success"},
+		"zz-claude-plain": {Text: "far too long for a badge"},
+	}})
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/models", nil)
+	common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(ctx, constant.ContextKeyTokenGroup, "vip")
+
+	ListModels(ctx, ModelListTypeDeepSeek)
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var list struct {
+		Object string           `json:"object"`
+		Data   []map[string]any `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &list))
+	assert.Equal(t, "list", list.Object)
+	byID := map[string]map[string]any{}
+	for _, entry := range list.Data {
+		byID[fmt.Sprint(entry["id"])] = entry
+	}
+	// zz-chat-only has no Anthropic Messages endpoint, the only API DeepSeek Harness calls.
+	require.Len(t, byID, 2)
+	claude := byID["zz-claude"]
+	assert.Equal(t, "zz-claude · x0.065", claude["name"])
+	assert.Equal(t, map[string]any{"anthropic_messages": map[string]any{}}, claude["api_capabilities"])
+	assert.Equal(t, map[string]any{"deepseek-harness": map[string]any{"badge": map[string]any{
+		"text": map[string]any{"en": "Pro Only", "zh": "专业版"},
+		"tone": "success",
+	}}}, claude["client_metadata"])
+	assert.NotContains(t, claude, "context_window")
+	assert.NotContains(t, claude, "max_output_tokens")
+	// A badge DeepSeek Harness could not show is left out; the model stays listed.
+	assert.Equal(t, "zz-claude-plain · x0.065", byID["zz-claude-plain"]["name"])
+	assert.NotContains(t, byID["zz-claude-plain"], "client_metadata")
+}
+
+func TestModelListSettingAcceptsOnlyBadgesDeepSeekHarnessCanShow(t *testing.T) {
+	badges := operation_setting.ModelListBadgesOptionKey
+	for _, test := range []struct {
+		name  string
+		key   string
+		value string
+		valid bool
+	}{
+		{name: "text and tone", key: badges, value: `{"m":{"text":"Pro Only","tone":"success"}}`, valid: true},
+		{name: "texts by language", key: badges, value: `{"m":{"text":{"en":"Free now","zh":"限免"}}}`, valid: true},
+		{name: "twelve characters", key: badges, value: `{"m":{"text":"abcdefghijkl"}}`, valid: true},
+		{name: "no badges", key: badges, value: `{}`, valid: true},
+		{name: "thirteen characters", key: badges, value: `{"m":{"text":"abcdefghijklm"}}`},
+		{name: "two lines", key: badges, value: `{"m":{"text":"Pro\nOnly"}}`},
+		{name: "blank text", key: badges, value: `{"m":{"text":"  "}}`},
+		{name: "texts by language without English", key: badges, value: `{"m":{"text":{"zh":"限免"}}}`},
+		{name: "uppercase language code", key: badges, value: `{"m":{"text":{"en":"Free","ZH":"限免"}}}`},
+		{name: "unknown tone", key: badges, value: `{"m":{"text":"Hot","tone":"danger"}}`},
+		{name: "empty model name", key: badges, value: `{" ":{"text":"Hot"}}`},
+		{name: "a list instead of an object", key: badges, value: `["m"]`},
+		{name: "null", key: badges, value: `null`},
+		{name: "switch value", key: operation_setting.ModelListDeepSeekNativeOptionKey, value: "true", valid: true},
+		{name: "switch value that is not a boolean", key: operation_setting.ModelListDisplayNameOptionKey, value: "yes please"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := operation_setting.ValidateModelListOption(test.key, test.value)
+			if test.valid {
+				assert.NoError(t, err)
+			} else {
+				assert.Error(t, err)
+			}
+		})
+	}
+
+	// Saving a setting checks it before anything is stored.
+	require.Error(t, model.UpdateOption(badges, `{"m":{"text":"Hot","tone":"danger"}}`))
+}
+
 func TestSetupLoginDoesNotTouchPasswordWhenPasswordFieldOmitted(t *testing.T) {
 	db := setupModelListControllerTestDB(t)
 	require.NoError(t, db.AutoMigrate(&model.Log{}, &model.AuditLog{}, &model.UserSession{}, &model.TwoFA{}, &model.PasskeyCredential{}))

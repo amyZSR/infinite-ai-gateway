@@ -9,6 +9,9 @@ type OpenAIModels struct {
 	Created                int                  `json:"created"`
 	OwnedBy                string               `json:"owned_by"`
 	SupportedEndpointTypes []types.EndpointType `json:"supported_endpoint_types"`
+	// Name is the name client apps show for the model, set only when the
+	// model list is asked to show the group ratio in it.
+	Name string `json:"name,omitempty"`
 }
 
 type AnthropicModel struct {

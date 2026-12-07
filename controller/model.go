@@ -287,6 +287,8 @@ func ListModels(c *gin.Context, modelType int) {
 	}
 
 	switch modelType {
+	case ModelListTypeDeepSeek:
+		c.JSON(http.StatusOK, deepSeekModelList(groups, userOpenAiModels))
 	case constant.ChannelTypeAnthropic:
 		useranthropicModels := make([]dto.AnthropicModel, len(userOpenAiModels))
 		for i, model := range userOpenAiModels {
@@ -322,6 +324,9 @@ func ListModels(c *gin.Context, modelType int) {
 			"nextPageToken": nil,
 		})
 	default:
+		if operation_setting.GetModelListSetting().DisplayNameEnabled {
+			nameModelsWithGroupRatio(groups, userOpenAiModels)
+		}
 		c.JSON(200, gin.H{
 			"success": true,
 			"data":    userOpenAiModels,

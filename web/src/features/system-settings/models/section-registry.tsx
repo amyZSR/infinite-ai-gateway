@@ -23,6 +23,7 @@ import { ClaudeSettingsCard } from './claude-settings-card'
 import { GeminiSettingsCard } from './gemini-settings-card'
 import { GlobalSettingsCard } from './global-settings-card'
 import { GrokSettingsCard } from './grok-settings-card'
+import { ModelListSettingsCard } from './model-list-settings-card'
 
 function formatJsonForEditor(value: string, fallback: string) {
   const raw = (value ?? '').toString().trim()
@@ -116,6 +117,25 @@ const MODELS_SECTIONS = [
             settings['grok.violation_deduction_enabled'] ?? true,
           'grok.violation_deduction_amount':
             settings['grok.violation_deduction_amount'] ?? 0.05,
+        }}
+      />
+    ),
+  },
+
+  {
+    id: 'model-list',
+    titleKey: 'Model List',
+    build: (settings: ModelSettings) => (
+      <ModelListSettingsCard
+        defaultValues={{
+          display_name_enabled:
+            settings['model_list_setting.display_name_enabled'],
+          deepseek_native_enabled:
+            settings['model_list_setting.deepseek_native_enabled'],
+          badges: formatJsonForEditor(
+            settings['model_list_setting.badges'],
+            '{}'
+          ),
         }}
       />
     ),
