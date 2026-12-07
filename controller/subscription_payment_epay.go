@@ -46,7 +46,8 @@ func SubscriptionRequestEpay(c *gin.Context) {
 		common.ApiErrorT(c, "Plan amount is too low")
 		return
 	}
-	if !operation_setting.ContainsPayMethod(req.PaymentMethod) {
+	// Subscriptions are paid through the main Epay gateway only.
+	if !operation_setting.ContainsPayMethod(req.PaymentMethod) || operation_setting.IsCryptoPayMethod(req.PaymentMethod) {
 		common.ApiErrorT(c, "Payment method does not exist")
 		return
 	}

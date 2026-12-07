@@ -77,6 +77,8 @@ const defaultBillingSettings: BillingSettings = {
   'payment_setting.compliance_confirmed_at': 0,
   'payment_setting.compliance_confirmed_by': 0,
   'payment_setting.compliance_confirmed_ip': '',
+  'crypto_payment_setting.epay_address': '',
+  'crypto_payment_setting.epay_pid': '',
   StripeApiSecret: '',
   StripeWebhookSecret: '',
   StripePriceId: '',

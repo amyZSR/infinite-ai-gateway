@@ -70,9 +70,15 @@ interface SubscriptionPlansCardProps {
   onPurchaseSuccess?: () => void | Promise<void>
 }
 
+// Stablecoin pay methods ("usdt.tron") use the crypto gateway, which takes
+// top-ups only; subscriptions are paid through the Epay gateway.
 function getEpayMethods(payMethods: PaymentMethod[] = []): PaymentMethod[] {
   return payMethods.filter(
-    (m) => m?.type && m.type !== 'stripe' && m.type !== 'creem'
+    (m) =>
+      m?.type &&
+      m.type !== 'stripe' &&
+      m.type !== 'creem' &&
+      !m.type.includes('.')
   )
 }
 

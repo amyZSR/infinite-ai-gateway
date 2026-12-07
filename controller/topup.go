@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,20 @@ func GetTopUpInfo(c *gin.Context) {
 	if !complianceConfirmed {
 		payMethods = []map[string]string{}
 	}
+	// Show each Epay gateway's pay methods only while that gateway can take
+	// payments, so the wallet never offers a button that is bound to fail.
+	cryptoEpayEnabled := isCryptoEpayEnabled()
+	epayConfigured := isEpayWebhookConfigured()
+	payMethods = slices.DeleteFunc(slices.Clone(payMethods), func(method map[string]string) bool {
+		switch method["type"] {
+		case model.PaymentMethodStripe, model.PaymentMethodCreem, model.PaymentMethodWaffo, model.PaymentMethodWaffoPancake:
+			return false
+		}
+		if operation_setting.IsCryptoPayMethod(method["type"]) {
+			return !cryptoEpayEnabled
+		}
+		return !epayConfigured
+	})
 
 	// 如果启用了 Stripe 支付，添加到支付方法列表
 	if isStripeTopUpEnabled() {
@@ -99,7 +114,7 @@ func GetTopUpInfo(c *gin.Context) {
 	}
 
 	data := gin.H{
-		"enable_online_topup":              isEpayTopUpEnabled(),
+		"enable_online_topup":              isEpayTopUpEnabled() || isCryptoEpayTopUpEnabled(),
 		"enable_stripe_topup":              isStripeTopUpEnabled(),
 		"enable_creem_topup":               isCreemTopUpEnabled(),
 		"enable_waffo_topup":               enableWaffo,
@@ -335,12 +350,21 @@ func RequestEpay(c *gin.Context) {
 		return
 	}
 
+	// Stablecoin pay methods ("usdt.tron") belong to the crypto gateway; its
+	// orders carry their own provider, so only its callbacks complete them.
+	notifyPath := "/api/user/epay/notify"
+	paymentProvider := model.PaymentProviderEpay
+	client := GetEpayClient()
+	if operation_setting.IsCryptoPayMethod(req.PaymentMethod) {
+		notifyPath = cryptoEpayNotifyPath
+		paymentProvider = model.PaymentProviderEpayCrypto
+		client = GetCryptoEpayClient()
+	}
 	callBackAddress := service.GetCallbackAddress()
 	returnUrl, _ := url.Parse(paymentReturnPath("/usage-logs"))
-	notifyUrl, _ := url.Parse(callBackAddress + "/api/user/epay/notify")
+	notifyUrl, _ := url.Parse(callBackAddress + notifyPath)
 	tradeNo := fmt.Sprintf("%s%d", common.GetRandomString(6), time.Now().Unix())
 	tradeNo = fmt.Sprintf("USR%dNO%s", id, tradeNo)
-	client := GetEpayClient()
 	if client == nil {
 		paymentError(c, common.NewMessage("Payment information has not been configured by administrator"))
 		return
@@ -371,7 +395,7 @@ func RequestEpay(c *gin.Context) {
 		Money:           payMoney,
 		TradeNo:         tradeNo,
 		PaymentMethod:   req.PaymentMethod,
-		PaymentProvider: model.PaymentProviderEpay,
+		PaymentProvider: paymentProvider,
 		CreateTime:      time.Now().Unix(),
 		Status:          common.TopUpStatusPending,
 	}

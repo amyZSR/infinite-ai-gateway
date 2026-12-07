@@ -34,7 +34,10 @@ const (
 )
 
 const (
-	PaymentProviderEpay         = "epay"
+	PaymentProviderEpay = "epay"
+	// PaymentProviderEpayCrypto marks orders of the second, stablecoin Epay
+	// gateway (operation_setting.CryptoPaymentSetting).
+	PaymentProviderEpayCrypto   = "epay_crypto"
 	PaymentProviderStripe       = "stripe"
 	PaymentProviderCreem        = "creem"
 	PaymentProviderWaffo        = "waffo"
@@ -175,6 +178,19 @@ func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, ta
 // alreadyDone=true 表示订单此前已完成，本次为幂等重复回调。
 // 进程内的 LockOrder 只是优化，正确性由本函数的数据库行锁保证。
 func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (alreadyDone bool, err error) {
+	return rechargeEpayOrder(tradeNo, PaymentProviderEpay, actualPaymentMethod, callerIp)
+}
+
+// RechargeEpayCrypto completes an order of the crypto Epay gateway in the
+// same way. Only orders created for that gateway qualify, and the stored pay
+// method is kept: the callback's type only echoes it back.
+func RechargeEpayCrypto(tradeNo string, callerIp string) (alreadyDone bool, err error) {
+	return rechargeEpayOrder(tradeNo, PaymentProviderEpayCrypto, "", callerIp)
+}
+
+// rechargeEpayOrder completes a pending order of the given Epay provider. An
+// order of any other provider fails with ErrPaymentMethodMismatch.
+func rechargeEpayOrder(tradeNo string, provider string, actualPaymentMethod string, callerIp string) (alreadyDone bool, err error) {
 	if tradeNo == "" {
 		return false, errors.New("payment order number not provided")
 	}
@@ -190,7 +206,7 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 		if err := lockForUpdate(tx).Where(refCol+" = ?", tradeNo).First(topUp).Error; err != nil {
 			return ErrTopUpNotFound
 		}
-		if topUp.PaymentProvider != PaymentProviderEpay {
+		if topUp.PaymentProvider != provider {
 			return ErrPaymentMethodMismatch
 		}
 		if topUp.Status == common.TopUpStatusSuccess {
@@ -229,7 +245,7 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, common.LogText("epay topup"))
 
 	common.SysLog(common.LogText("Epay top-up succeeded trade_no=%s user_id=%d quota_to_add=%d money=%.2f", topUp.TradeNo, topUp.UserId, quotaToAdd, topUp.Money))
-	RecordTopupLog(topUp.UserId, common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", topUp.Money)}), callerIp, topUp.PaymentMethod, PaymentProviderEpay)
+	RecordTopupLog(topUp.UserId, common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", topUp.Money)}), callerIp, topUp.PaymentMethod, provider)
 	return false, nil
 }
 

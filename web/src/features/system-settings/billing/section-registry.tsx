@@ -21,6 +21,7 @@ import { parseCurrencyDisplayType } from '@/lib/currency'
 import { CheckinSettingsSection } from '../general/checkin-settings-section'
 import { PricingSection } from '../general/pricing-section'
 import { QuotaSettingsSection } from '../general/quota-settings-section'
+import { CryptoPaymentSettingsSection } from '../integrations/crypto-payment-settings-section'
 import { PaymentSettingsSection } from '../integrations/payment-settings-section'
 import { RatioSettingsCard } from '../models/ratio-settings-card'
 import type { BillingSettings } from '../types'
@@ -189,6 +190,18 @@ const BILLING_SECTIONS = [
             settings['payment_setting.compliance_terms_version'] ?? '',
           confirmedAt: settings['payment_setting.compliance_confirmed_at'] ?? 0,
           confirmedBy: settings['payment_setting.compliance_confirmed_by'] ?? 0,
+        }}
+      />
+    ),
+  },
+  {
+    id: 'crypto-payment',
+    titleKey: 'Crypto Payment Gateway',
+    build: (settings: BillingSettings) => (
+      <CryptoPaymentSettingsSection
+        defaultValues={{
+          address: settings['crypto_payment_setting.epay_address'] ?? '',
+          pid: settings['crypto_payment_setting.epay_pid'] ?? '',
         }}
       />
     ),
