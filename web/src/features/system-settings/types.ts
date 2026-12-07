@@ -248,6 +248,9 @@ export type ModelSettings = {
   'model_list_setting.display_name_enabled': boolean
   'model_list_setting.deepseek_native_enabled': boolean
   'model_list_setting.badges': string
+  'upstream_price_sync.enabled': boolean
+  'upstream_price_sync.channels': string
+  'upstream_price_sync.report': string
   ModelPrice: string
   ModelRatio: string
   CacheRatio: string

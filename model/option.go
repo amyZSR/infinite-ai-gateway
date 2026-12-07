@@ -255,6 +255,14 @@ func validateOptionValue(key string, value string) error {
 	if err := operation_setting.ValidateModelListOption(key, value); err != nil {
 		return err
 	}
+	if err := operation_setting.ValidateUpstreamPriceSyncOption(key, value); err != nil {
+		return err
+	}
+	if key == "GroupRatio" || key == "group_ratio_setting.group_ratio" {
+		if err := ratio_setting.CheckGroupRatio(value); err != nil {
+			return err
+		}
+	}
 	if key == "EmailProvider" || key == "ResendApiKey" || key == "ResendFrom" {
 		if key == "EmailProvider" && value != "smtp" && value != "resend" {
 			return common.NewMessage("Email sending method must be SMTP or Resend")
@@ -294,6 +302,17 @@ func validateOptionValue(key string, value string) error {
 	return nil
 }
 
+// groupRatioOptionPairs pairs the legacy group ratio keys with the keys of
+// the group_ratio_setting section. Both keys of a pair load into the same map,
+// so they are written together: stored rows that differ would leave the map
+// to whichever row loads last.
+var groupRatioOptionPairs = map[string]string{
+	"GroupRatio":                            "group_ratio_setting.group_ratio",
+	"group_ratio_setting.group_ratio":       "GroupRatio",
+	"GroupGroupRatio":                       "group_ratio_setting.group_group_ratio",
+	"group_ratio_setting.group_group_ratio": "GroupGroupRatio",
+}
+
 func UpdateOption(key string, value string) error {
 	if IsRequestPolicyOption(key) {
 		return UpdateRequestPolicyOptions(map[string]string{key: value})
@@ -304,6 +323,9 @@ func UpdateOption(key string, value string) error {
 	}
 	if IsModelPricingOption(key) {
 		return UpdateModelPricingOptions(map[string]string{key: value})
+	}
+	if _, paired := groupRatioOptionPairs[key]; paired {
+		return UpdateOptionsBulk(map[string]string{key: value})
 	}
 	if err := validateOptionValue(key, value); err != nil {
 		return err
@@ -339,6 +361,19 @@ func UpdateOptionsBulk(values map[string]string) error {
 			return err
 		}
 	}
+	// A group ratio key is written together with its pair.
+	paired := maps.Clone(values)
+	for key, value := range values {
+		pair, ok := groupRatioOptionPairs[key]
+		if !ok {
+			continue
+		}
+		if other, given := values[pair]; given && other != value {
+			return common.NewMessage("Both keys of a group ratio setting must be saved with the same value")
+		}
+		paired[pair] = value
+	}
+	values = paired
 	for key, value := range values {
 		if err := validateOptionValue(key, value); err != nil {
 			return err

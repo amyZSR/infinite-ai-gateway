@@ -36,6 +36,8 @@ var accessTokenExemptRoutes = []string{
 	"GET /api/home_page_content",
 	"GET /api/ratio_config",
 	"GET /api/user/groups",
+	// The price sync service polls it without a credential.
+	"GET /api/upstream_price_sync/revision",
 
 	// Anonymous account entry points.
 	"GET /api/verification",

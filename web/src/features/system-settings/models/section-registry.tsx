@@ -23,7 +23,12 @@ import { ClaudeSettingsCard } from './claude-settings-card'
 import { GeminiSettingsCard } from './gemini-settings-card'
 import { GlobalSettingsCard } from './global-settings-card'
 import { GrokSettingsCard } from './grok-settings-card'
+import {
+  parsePriceSyncChannels,
+  parsePriceSyncReport,
+} from './lib/upstream-price-sync'
 import { ModelListSettingsCard } from './model-list-settings-card'
+import { UpstreamPriceSyncCard } from './upstream-price-sync-card'
 
 function formatJsonForEditor(value: string, fallback: string) {
   const raw = (value ?? '').toString().trim()
@@ -137,6 +142,22 @@ const MODELS_SECTIONS = [
             '{}'
           ),
         }}
+      />
+    ),
+  },
+
+  {
+    id: 'upstream-price-sync',
+    titleKey: 'Upstream Price Sync',
+    build: (settings: ModelSettings) => (
+      <UpstreamPriceSyncCard
+        defaultValues={{
+          enabled: settings['upstream_price_sync.enabled'],
+          channels: parsePriceSyncChannels(
+            settings['upstream_price_sync.channels']
+          ),
+        }}
+        report={parsePriceSyncReport(settings['upstream_price_sync.report'])}
       />
     ),
   },
