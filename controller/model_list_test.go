@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -746,22 +747,43 @@ func TestListModelsNamesShowTheGroupRatioRequestsAreChargedAt(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			withModelListSetting(t, operation_setting.ModelListSetting{DisplayNameEnabled: test.enabled})
-			recorder := httptest.NewRecorder()
-			ctx, _ := gin.CreateTestContext(recorder)
-			ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
-			common.SetContextKey(ctx, constant.ContextKeyUserGroup, test.userGroup)
-			common.SetContextKey(ctx, constant.ContextKeyTokenGroup, test.tokenGroup)
-			if test.autoGroups != nil {
-				common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, test.autoGroups)
+			// Anthropic's format always has a display name: the model ID when
+			// the setting gives the model no name.
+			wantDisplayNames := map[string]string{}
+			for id, name := range test.want {
+				wantDisplayNames[id] = cmp.Or(name, id)
 			}
+			for _, format := range []struct {
+				listType  int
+				nameField string
+				want      map[string]string
+			}{
+				{listType: constant.ChannelTypeOpenAI, nameField: "name", want: test.want},
+				{listType: constant.ChannelTypeAnthropic, nameField: "display_name", want: wantDisplayNames},
+			} {
+				recorder := httptest.NewRecorder()
+				ctx, _ := gin.CreateTestContext(recorder)
+				ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+				common.SetContextKey(ctx, constant.ContextKeyUserGroup, test.userGroup)
+				common.SetContextKey(ctx, constant.ContextKeyTokenGroup, test.tokenGroup)
+				if test.autoGroups != nil {
+					common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, test.autoGroups)
+				}
 
-			ListModels(ctx, constant.ChannelTypeOpenAI)
+				ListModels(ctx, format.listType)
 
-			names := map[string]string{}
-			for _, item := range decodeListModelsPayload(t, recorder).Data {
-				names[item.Id] = item.Name
+				require.Equal(t, http.StatusOK, recorder.Code)
+				var list struct {
+					Data []map[string]any `json:"data"`
+				}
+				require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &list))
+				names := map[string]string{}
+				for _, item := range list.Data {
+					name, _ := item[format.nameField].(string)
+					names[fmt.Sprint(item["id"])] = name
+				}
+				assert.Equal(t, format.want, names, format.nameField)
 			}
-			assert.Equal(t, test.want, names)
 		})
 	}
 }

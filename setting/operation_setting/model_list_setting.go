@@ -20,9 +20,10 @@ const (
 // ModelListSetting decides what the model lists tell client apps besides the
 // model IDs. Both switches are off by default.
 type ModelListSetting struct {
-	// DisplayNameEnabled gives each model of the OpenAI-format /v1/models
-	// list a name with the group ratio its requests are charged at, such as
-	// "gpt-5 · x0.065". Some clients send the name back as the model ID.
+	// DisplayNameEnabled gives each model of the /v1/models list, in OpenAI's
+	// format and in Anthropic's, a name with the group ratio its requests are
+	// charged at, such as "gpt-5 · x0.065". Some clients send the name back
+	// as the model ID.
 	DisplayNameEnabled bool `json:"display_name_enabled"`
 	// DeepSeekNativeEnabled answers a request for /models that carries an
 	// API key with the model list in DeepSeek's format, which DeepSeek

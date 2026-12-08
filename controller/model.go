@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"fmt"
 	"net/http"
 	"slices"
@@ -290,12 +291,15 @@ func ListModels(c *gin.Context, modelType int) {
 	case ModelListTypeDeepSeek:
 		c.JSON(http.StatusOK, deepSeekModelList(groups, userOpenAiModels))
 	case constant.ChannelTypeAnthropic:
+		if operation_setting.GetModelListSetting().DisplayNameEnabled {
+			nameModelsWithGroupRatio(groups, userOpenAiModels)
+		}
 		useranthropicModels := make([]dto.AnthropicModel, len(userOpenAiModels))
 		for i, model := range userOpenAiModels {
 			useranthropicModels[i] = dto.AnthropicModel{
 				ID:          model.Id,
 				CreatedAt:   time.Unix(int64(model.Created), 0).UTC().Format(time.RFC3339),
-				DisplayName: model.Id,
+				DisplayName: cmp.Or(model.Name, model.Id),
 				Type:        "model",
 			}
 		}
