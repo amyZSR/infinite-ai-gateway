@@ -188,8 +188,9 @@ func RechargeEpayCrypto(tradeNo string, callerIp string) (alreadyDone bool, err 
 	return rechargeEpayOrder(tradeNo, PaymentProviderEpayCrypto, "", callerIp)
 }
 
-// rechargeEpayOrder completes a pending order of the given Epay provider. An
-// order of any other provider fails with ErrPaymentMethodMismatch.
+// rechargeEpayOrder completes a pending order of the given Epay provider, or an
+// expired stablecoin order (payableAfterExpiry). An order of any other provider
+// fails with ErrPaymentMethodMismatch.
 func rechargeEpayOrder(tradeNo string, provider string, actualPaymentMethod string, callerIp string) (alreadyDone bool, err error) {
 	if tradeNo == "" {
 		return false, errors.New("payment order number not provided")
@@ -213,7 +214,7 @@ func rechargeEpayOrder(tradeNo string, provider string, actualPaymentMethod stri
 			alreadyDone = true
 			return nil
 		}
-		if topUp.Status != common.TopUpStatusPending {
+		if topUp.Status != common.TopUpStatusPending && !topUp.payableAfterExpiry() {
 			return ErrTopUpStatusInvalid
 		}
 		if actualPaymentMethod != "" && topUp.PaymentMethod != actualPaymentMethod {
@@ -490,7 +491,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 			return nil
 		}
 
-		if topUp.Status != common.TopUpStatusPending {
+		if topUp.Status != common.TopUpStatusPending && !topUp.payableAfterExpiry() {
 			return common.NewMessage("Order is not pending payment and cannot be completed")
 		}
 

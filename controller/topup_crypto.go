@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -23,6 +24,60 @@ import (
 // orders.
 
 const cryptoEpayNotifyPath = "/api/user/epay/crypto/notify"
+
+const (
+	// maxUnpaidCryptoTopUps caps a user's unpaid stablecoin orders. Each one
+	// holds a unique amount at the gateway while it waits for payment, so a
+	// flood of them could leave no free amount for other buyers.
+	maxUnpaidCryptoTopUps = 5
+	// cryptoTopUpPayWindow matches the gateway's order lifetime (EPUSDT's
+	// order_expiration_time). Unpaid orders older than this no longer count.
+	cryptoTopUpPayWindow = 30 * time.Minute
+	// cryptoTopUpExpireAfter is when an unpaid stablecoin order is shown as
+	// expired: well after its gateway order has lapsed.
+	cryptoTopUpExpireAfter    = time.Hour
+	cryptoTopUpExpiryInterval = 5 * time.Minute
+)
+
+// rejectTooManyUnpaidCryptoTopUps answers a new stablecoin order with an error
+// while the user already has maxUnpaidCryptoTopUps unpaid orders that their
+// gateway is still waiting for.
+func rejectTooManyUnpaidCryptoTopUps(c *gin.Context, userId int) bool {
+	count, err := model.CountRecentUnpaidCryptoTopUps(userId, time.Now().Add(-cryptoTopUpPayWindow).Unix())
+	if err != nil {
+		logger.LogError(c.Request.Context(), common.LogText("failed to count unpaid crypto top-ups user_id=%d error=%q", userId, err.Error()))
+		paymentError(c, common.NewMessage("Failed to create order"))
+		return true
+	}
+	if count >= maxUnpaidCryptoTopUps {
+		paymentError(c, common.NewMessage("You already have {{max}} unpaid crypto orders. Pay one of them or try again later", map[string]any{"max": maxUnpaidCryptoTopUps}))
+		return true
+	}
+	return false
+}
+
+// StartCryptoTopUpExpiry marks unpaid stablecoin top-ups as expired once their
+// gateway order has long lapsed, so the billing history stops listing them as
+// pending. A late payment still settles: RechargeEpayCrypto and the
+// operator's completion accept expired stablecoin orders.
+func StartCryptoTopUpExpiry() {
+	if !common.IsMasterNode {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(cryptoTopUpExpiryInterval)
+		defer ticker.Stop()
+		for {
+			expired, err := model.ExpireUnpaidCryptoTopUps(time.Now().Add(-cryptoTopUpExpireAfter).Unix())
+			if err != nil {
+				common.SysError(common.LogText("failed to expire unpaid crypto top-ups: %s", err.Error()))
+			} else if expired > 0 {
+				common.SysLog(common.LogText("expired %d unpaid crypto top-ups", expired))
+			}
+			<-ticker.C
+		}
+	}()
+}
 
 // isCryptoEpayEnabled reports whether the crypto gateway may take payments
 // and settle their callbacks. It does not need a listed crypto pay method:

@@ -369,6 +369,15 @@ func RequestEpay(c *gin.Context) {
 		paymentError(c, common.NewMessage("Payment information has not been configured by administrator"))
 		return
 	}
+	if paymentProvider == model.PaymentProviderEpayCrypto {
+		// Count and insert under one lock, so parallel requests cannot pass the cap together.
+		limitKey := fmt.Sprintf("crypto-topup-user-%d", id)
+		LockOrder(limitKey)
+		defer UnlockOrder(limitKey)
+		if rejectTooManyUnpaidCryptoTopUps(c, id) {
+			return
+		}
+	}
 	uri, params, err := client.Purchase(&epay.PurchaseArgs{
 		Type:           req.PaymentMethod,
 		ServiceTradeNo: tradeNo,

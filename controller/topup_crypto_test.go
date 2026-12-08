@@ -5,8 +5,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Calcium-Ion/go-epay/epay"
 	"github.com/QuantumNous/new-api/common"
@@ -88,6 +90,29 @@ func setupCryptoEpayTestDB(t *testing.T) {
 	t.Helper()
 	db := setupModelListControllerTestDB(t)
 	require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.Log{}, &model.SubscriptionPlan{}))
+	setCryptoEpayTestQuota(t)
+}
+
+// cryptoEpayTestDatabases are the databases the stablecoin order tests run
+// on: SQLite always, MySQL and PostgreSQL when the variable names a loopback
+// instance.
+var cryptoEpayTestDatabases = []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}}
+
+// setupCryptoEpayTestDatabase opens a fresh database of the given kind for a
+// test that already ran setupCryptoEpayTest, and skips the test when the
+// database is not configured.
+func setupCryptoEpayTestDatabase(t *testing.T, kind string, env string) {
+	t.Helper()
+	if env != "" && os.Getenv(env) == "" {
+		t.Skip("set " + env + " to run this database")
+	}
+	db := modelManagementDB(t, kind, os.Getenv(env))
+	require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.Log{}))
+	setCryptoEpayTestQuota(t)
+}
+
+func setCryptoEpayTestQuota(t *testing.T) {
+	t.Helper()
 	originalQuotaPerUnit := common.QuotaPerUnit
 	originalPrice := operation_setting.Price
 	originalDisplayType := operation_setting.GetGeneralSetting().QuotaDisplayType
@@ -289,6 +314,181 @@ func TestCryptoEpayNotifyCompletesOnlyCryptoOrders(t *testing.T) {
 	assert.Equal(t, "fail", sendEpayCallbackForTest(t, router, http.MethodGet, "/api/user/epay/notify", mainSigned))
 	assert.Equal(t, common.TopUpStatusPending, orderStatus("CRYPTOORDER2"))
 	assert.Equal(t, 2*500000, userQuota())
+}
+
+func TestRequestEpayCapsUnpaidCryptoOrdersPerUser(t *testing.T) {
+	recent := time.Now().Add(-10 * time.Minute).Unix()
+	pastPayWindow := time.Now().Add(-31 * time.Minute).Unix()
+	type orders struct {
+		provider string
+		status   string
+		created  int64
+		count    int
+	}
+	testCases := []struct {
+		name        string
+		existing    []orders
+		payMethod   string
+		wantCreated bool
+	}{
+		{
+			name:        "four unpaid crypto orders leave room for a fifth",
+			existing:    []orders{{model.PaymentProviderEpayCrypto, common.TopUpStatusPending, recent, 4}},
+			payMethod:   "usdt.tron",
+			wantCreated: true,
+		},
+		{
+			name:        "five unpaid crypto orders block a sixth",
+			existing:    []orders{{model.PaymentProviderEpayCrypto, common.TopUpStatusPending, recent, 5}},
+			payMethod:   "usdt.tron",
+			wantCreated: false,
+		},
+		{
+			name: "unpaid crypto orders past the gateway's pay window no longer count",
+			existing: []orders{
+				{model.PaymentProviderEpayCrypto, common.TopUpStatusPending, pastPayWindow, 5},
+				{model.PaymentProviderEpayCrypto, common.TopUpStatusPending, recent, 4},
+			},
+			payMethod:   "usdt.tron",
+			wantCreated: true,
+		},
+		{
+			name: "unpaid Epay orders and paid or expired crypto orders do not count",
+			existing: []orders{
+				{model.PaymentProviderEpay, common.TopUpStatusPending, recent, 5},
+				{model.PaymentProviderEpayCrypto, common.TopUpStatusSuccess, recent, 5},
+				{model.PaymentProviderEpayCrypto, common.TopUpStatusExpired, recent, 5},
+			},
+			payMethod:   "usdt.tron",
+			wantCreated: true,
+		},
+		{
+			name:        "Epay orders are not capped by unpaid crypto orders",
+			existing:    []orders{{model.PaymentProviderEpayCrypto, common.TopUpStatusPending, recent, 5}},
+			payMethod:   "alipay",
+			wantCreated: true,
+		},
+	}
+	for _, database := range cryptoEpayTestDatabases {
+		t.Run(database.kind, func(t *testing.T) {
+			setupCryptoEpayTest(t)
+			setupCryptoEpayTestDatabase(t, database.kind, database.env)
+			for i, tc := range testCases {
+				t.Run(tc.name, func(t *testing.T) {
+					userId := 20 + i
+					require.NoError(t, model.DB.Create(&model.User{
+						Id: userId, Username: fmt.Sprintf("crypto_cap_user_%d", i), AffCode: fmt.Sprintf("CAP%d", userId),
+						Group: "default", Status: common.UserStatusEnabled,
+					}).Error)
+					for j, group := range tc.existing {
+						payMethod := "usdt.tron"
+						if group.provider == model.PaymentProviderEpay {
+							payMethod = "alipay"
+						}
+						for k := range group.count {
+							require.NoError(t, model.DB.Create(&model.TopUp{
+								UserId: userId, Amount: 10, Money: 10, TradeNo: fmt.Sprintf("CAP%d-%d-%d", userId, j, k), PaymentMethod: payMethod,
+								PaymentProvider: group.provider, CreateTime: group.created, Status: group.status,
+							}).Error)
+						}
+					}
+					recorder := httptest.NewRecorder()
+					ctx, _ := gin.CreateTestContext(recorder)
+					ctx.Set("id", userId)
+					ctx.Request = httptest.NewRequest(http.MethodPost, "/api/user/pay", strings.NewReader(fmt.Sprintf(`{"amount":10,"payment_method":%q}`, tc.payMethod)))
+					ctx.Request.Header.Set("Content-Type", "application/json")
+
+					RequestEpay(ctx)
+
+					var response struct {
+						Message       string         `json:"message"`
+						MessageKey    string         `json:"message_key"`
+						MessageParams map[string]any `json:"message_params"`
+					}
+					require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+					var created int64
+					require.NoError(t, model.DB.Model(&model.TopUp{}).Where("user_id = ? AND trade_no LIKE ?", userId, "USR%").Count(&created).Error)
+					if tc.wantCreated {
+						assert.Equal(t, "success", response.Message, recorder.Body.String())
+						assert.Equal(t, int64(1), created)
+						return
+					}
+					assert.Equal(t, "error", response.Message)
+					assert.Equal(t, "You already have {{max}} unpaid crypto orders. Pay one of them or try again later", response.MessageKey)
+					assert.Equal(t, map[string]any{"max": float64(5)}, response.MessageParams)
+					assert.Zero(t, created)
+				})
+			}
+		})
+	}
+}
+
+func TestExpiredCryptoTopUpsStillSettle(t *testing.T) {
+	for _, database := range cryptoEpayTestDatabases {
+		t.Run(database.kind, func(t *testing.T) {
+			setupCryptoEpayTest(t)
+			setupCryptoEpayTestDatabase(t, database.kind, database.env)
+			const userId = 12
+			require.NoError(t, model.DB.Create(&model.User{Id: userId, Username: "crypto_expiry_user", Status: common.UserStatusEnabled}).Error)
+			now := time.Now()
+			createOrder := func(tradeNo string, provider string, payMethod string, created time.Time) {
+				require.NoError(t, model.DB.Create(&model.TopUp{
+					UserId: userId, Amount: 2, Money: 2, TradeNo: tradeNo, PaymentMethod: payMethod,
+					PaymentProvider: provider, CreateTime: created.Unix(), Status: common.TopUpStatusPending,
+				}).Error)
+			}
+			orderStatus := func(tradeNo string) string {
+				order := model.GetTopUpByTradeNo(tradeNo)
+				require.NotNil(t, order)
+				return order.Status
+			}
+			userQuota := func() int {
+				var user model.User
+				require.NoError(t, model.DB.Select("quota").Where("id = ?", userId).First(&user).Error)
+				return user.Quota
+			}
+			createOrder("CRYPTOLATE", model.PaymentProviderEpayCrypto, "usdt.tron", now.Add(-2*time.Hour))
+			createOrder("CRYPTOMANUAL", model.PaymentProviderEpayCrypto, "usdt.tron", now.Add(-2*time.Hour))
+			createOrder("CRYPTORECENT", model.PaymentProviderEpayCrypto, "usdt.tron", now.Add(-10*time.Minute))
+			createOrder("MAINOLD", model.PaymentProviderEpay, "alipay", now.Add(-2*time.Hour))
+
+			// Only stablecoin orders created before the cutoff expire.
+			expired, err := model.ExpireUnpaidCryptoTopUps(now.Add(-time.Hour).Unix())
+			require.NoError(t, err)
+			assert.Equal(t, int64(2), expired)
+			for tradeNo, want := range map[string]string{
+				"CRYPTOLATE": common.TopUpStatusExpired, "CRYPTOMANUAL": common.TopUpStatusExpired,
+				"CRYPTORECENT": common.TopUpStatusPending, "MAINOLD": common.TopUpStatusPending,
+			} {
+				assert.Equal(t, want, orderStatus(tradeNo), tradeNo)
+			}
+
+			// A transfer the gateway confirms after expiry is still credited, once.
+			router := gin.New()
+			router.Any(cryptoEpayNotifyPath, CryptoEpayNotify)
+			latePayment := signEpayParamsForTest(t, cryptoTestPid, cryptoTestSecret, map[string]string{
+				"trade_no": "T-CRYPTOLATE", "out_trade_no": "CRYPTOLATE", "type": "usdt.tron", "name": "credits",
+				"money": "2.0000", "trade_status": epay.StatusTradeSuccess,
+			})
+			assert.Equal(t, "success", sendEpayCallbackForTest(t, router, http.MethodPost, cryptoEpayNotifyPath, latePayment))
+			assert.Equal(t, common.TopUpStatusSuccess, orderStatus("CRYPTOLATE"))
+			assert.Equal(t, 2*500000, userQuota())
+			assert.Equal(t, "success", sendEpayCallbackForTest(t, router, http.MethodPost, cryptoEpayNotifyPath, latePayment))
+			assert.Equal(t, 2*500000, userQuota(), "a repeated callback must not credit again")
+
+			// An admin completes an expired stablecoin order by hand.
+			require.NoError(t, model.ManualCompleteTopUp("CRYPTOMANUAL", "127.0.0.1"))
+			assert.Equal(t, common.TopUpStatusSuccess, orderStatus("CRYPTOMANUAL"))
+			assert.Equal(t, 4*500000, userQuota())
+
+			// An expired order of any other gateway stays closed.
+			require.NoError(t, model.DB.Model(&model.TopUp{}).Where("trade_no = ?", "MAINOLD").Update("status", common.TopUpStatusExpired).Error)
+			err = model.ManualCompleteTopUp("MAINOLD", "127.0.0.1")
+			require.Error(t, err)
+			assert.Equal(t, "Order is not pending payment and cannot be completed", err.Error())
+			assert.Equal(t, 4*500000, userQuota())
+		})
+	}
 }
 
 func TestGetTopUpInfoListsPayMethodsOfConfiguredGateways(t *testing.T) {

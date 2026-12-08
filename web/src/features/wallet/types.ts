@@ -265,6 +265,8 @@ export interface TopupRecord {
   trade_no: string
   /** Payment method type */
   payment_method: string
+  /** Gateway that created the order, such as "epay" or "epay_crypto" */
+  payment_provider?: string
   /** Creation timestamp */
   create_time: number
   /** Completion timestamp */

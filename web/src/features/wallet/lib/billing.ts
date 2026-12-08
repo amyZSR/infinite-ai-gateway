@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import type { StatusBadgeProps } from '@/components/status-badge'
 import { formatTimestampToDate } from '@/lib/format'
 
-import type { TopupStatus } from '../types'
+import type { TopupRecord, TopupStatus } from '../types'
 
 // ============================================================================
 // Billing Utility Functions
@@ -53,6 +53,17 @@ export const STATUS_CONFIG: Record<TopupStatus, StatusConfig> = {
  */
 export function getStatusConfig(status: TopupStatus): StatusConfig {
   return STATUS_CONFIG[status] || STATUS_CONFIG.pending
+}
+
+/**
+ * Whether an admin may complete the order by hand: any pending order, and an
+ * expired stablecoin order, whose late transfer the server still credits.
+ */
+export function canCompleteTopup(record: TopupRecord): boolean {
+  if (record.status === 'pending') return true
+  return (
+    record.status === 'expired' && record.payment_provider === 'epay_crypto'
+  )
 }
 
 /**
