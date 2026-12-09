@@ -204,10 +204,7 @@ export function UpstreamPriceSyncCredentials(
   )
 
   return (
-    <div className='flex flex-col gap-4 border-t pt-4'>
-      <div className='text-sm font-medium'>
-        {t('Credentials of the service')}
-      </div>
+    <div className='flex flex-col gap-4'>
       {status && !status.available && (
         <Alert variant='destructive'>
           <AlertDescription>

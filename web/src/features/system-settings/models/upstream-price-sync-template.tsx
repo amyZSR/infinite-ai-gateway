@@ -62,12 +62,6 @@ export function UpstreamPriceSyncTemplate(
 
   return (
     <div className='flex flex-col gap-3'>
-      <div className='text-sm font-medium'>{t('New channels')}</div>
-      <p className='text-muted-foreground text-sm'>
-        {t(
-          'Channels created for upstream groups are named after the upstream and the group, serve a group of the same name, and are listed in the synced channels below, where they can be locked or given their own markup.'
-        )}
-      </p>
       <SettingsFormGrid>
         <FormField
           control={props.form.control}

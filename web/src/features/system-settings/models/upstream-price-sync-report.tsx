@@ -30,6 +30,7 @@ import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { updateSystemOption } from '../api'
+import { SettingsCard } from '../components/settings-card'
 import {
   PRICE_SYNC_KEYS,
   priceSyncAlertText,
@@ -115,201 +116,222 @@ export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
     mode = report.locked ? t('Locked') : t('Applying changes')
   }
 
+  // The report is four cards: what the service did last and the requests
+  // to it, each upstream's groups, each synced channel, the latest changes.
   return (
-    <div className='flex flex-col gap-4 border-t pt-4'>
-      <div className='flex flex-wrap items-center gap-2'>
-        <div className='text-sm font-medium'>{t('Sync report')}</div>
-        {report && (
-          <StatusBadge
-            variant={report.enabled && !report.locked ? 'success' : 'neutral'}
-            label={mode}
-          />
-        )}
-      </div>
-      {report ? (
-        <p className='text-muted-foreground text-sm'>
-          {t(
-            'Last full check: {{checked}}; upstream prices read: {{upstream}}',
-            {
-              checked: formatTimestampToDate(report.checked_at),
-              upstream: formatTimestampToDate(report.upstream_checked_at),
-            }
-          )}
-        </p>
-      ) : (
-        <p className='text-muted-foreground text-sm'>
-          {t(
-            'No report yet. Once the price sync service of the deploy kit runs with its token, it reports here within a minute.'
-          )}
-        </p>
-      )}
-      {report?.notify && (
-        <p className='text-muted-foreground text-sm'>
-          {report.notify.ready
-            ? t('Email notices: on, {{queued}} waiting', {
-                queued: report.notify.queued,
-              })
-            : t('Email notices: off or not set up')}
-          {report.notify.last_error &&
-            ` · ${t('Last email failed: {{message}}', { message: report.notify.last_error })}`}
-        </p>
-      )}
-
-      <div className='flex flex-wrap gap-2'>
-        <Button
-          type='button'
-          variant='outline'
-          size='sm'
-          disabled={busy}
-          onClick={() => send.mutate({ action: 'check' })}
-        >
-          {t('Check now')}
-        </Button>
-        <Button
-          type='button'
-          variant='outline'
-          size='sm'
-          disabled={busy || !props.enabled}
-          onClick={() => send.mutate({ action: 'apply' })}
-        >
-          {t('Apply now')}
-        </Button>
-        {openAlerts.length > 0 && (
-          <Button
-            type='button'
-            variant='outline'
-            size='sm'
-            disabled={busy}
-            onClick={() => send.mutate({ action: 'acknowledge_alerts' })}
-          >
-            {t('Acknowledge alerts')}
-          </Button>
-        )}
-        <Button
-          type='button'
-          variant='outline'
-          size='sm'
-          disabled={busy}
-          onClick={() => send.mutate({ action: 'test_notify' })}
-        >
-          {t('Send a test email')}
-        </Button>
-      </div>
-      {!props.enabled && (
-        <p className='text-muted-foreground text-sm'>
-          {t(
-            'Apply now and Confirm removals need Allow changes to be on and saved.'
-          )}
-        </p>
-      )}
-      {waiting && (
-        <p className='text-muted-foreground flex items-center gap-2 text-sm'>
-          <Spinner aria-hidden='true' />
-          {t('Waiting for the price sync service…')}
-        </p>
-      )}
-      {timedOut && (
-        <p className='text-destructive text-sm'>
-          {t(
-            'The price sync service did not answer within two minutes. Check that it is running.'
-          )}
-        </p>
-      )}
-      {!waiting && lastCommand && (
-        <p className='text-muted-foreground text-sm'>
-          {t('Last request ({{time}}): {{result}}', {
-            time: formatTimestampToDate(lastCommand.done_at),
-            result: priceSyncCommandResultText(t, lastCommand),
-          })}
-        </p>
-      )}
-
-      {report && report.alerts.length > 0 && (
-        <ul className='flex flex-col gap-2' aria-label={t('Alerts')}>
-          {report.alerts.map((alert) => (
-            <li key={alert.key} className='flex items-start gap-2 text-sm'>
+    <>
+      <SettingsCard title={t('Sync report')} className='shadow-none'>
+        <div className='flex flex-col gap-4'>
+          {report && (
+            <div>
               <StatusBadge
-                variant={alert.acknowledged ? 'neutral' : 'warning'}
-                label={alert.acknowledged ? t('Acknowledged') : t('Alert')}
+                variant={
+                  report.enabled && !report.locked ? 'success' : 'neutral'
+                }
+                label={mode}
               />
-              <span>
-                {priceSyncAlertText(t, alert)}
-                <span className='text-muted-foreground'>
-                  {' · '}
-                  {formatTimestampToDate(alert.since)}
-                </span>
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
+            </div>
+          )}
+          {report ? (
+            <p className='text-muted-foreground text-sm'>
+              {t(
+                'Last full check: {{checked}}; upstream prices read: {{upstream}}',
+                {
+                  checked: formatTimestampToDate(report.checked_at),
+                  upstream: formatTimestampToDate(report.upstream_checked_at),
+                }
+              )}
+            </p>
+          ) : (
+            <p className='text-muted-foreground text-sm'>
+              {t(
+                'No report yet. Once the price sync service of the deploy kit runs with its token, it reports here within a minute.'
+              )}
+            </p>
+          )}
+          {report?.notify && (
+            <p className='text-muted-foreground text-sm'>
+              {report.notify.ready
+                ? t('Email notices: on, {{queued}} waiting', {
+                    queued: report.notify.queued,
+                  })
+                : t('Email notices: off or not set up')}
+              {report.notify.last_error &&
+                ` · ${t('Last email failed: {{message}}', { message: report.notify.last_error })}`}
+            </p>
+          )}
 
-      {report?.removals.map((removal) => (
-        <div
-          key={`${removal.channel_id}-${removal.id}`}
-          className='flex flex-col gap-2 rounded-md border p-3'
-        >
-          <p className='text-sm'>
-            {t(
-              'Channel {{channel}} would lose these models at once. So many removals in one go can mean the upstream is having trouble, so they wait for you:',
-              { channel: removal.channel_id }
-            )}
-          </p>
-          <ul className='text-muted-foreground text-sm'>
-            {removal.items.map((item) => (
-              <li key={item.model}>
-                {t('{{model}} ({{reason}})', {
-                  model: item.model,
-                  reason: priceSyncReasonText(t, item.reason),
-                })}
-              </li>
-            ))}
-          </ul>
-          <div>
+          <div className='flex flex-wrap gap-2'>
             <Button
               type='button'
-              variant='destructive'
+              variant='outline'
+              size='sm'
+              disabled={busy}
+              onClick={() => send.mutate({ action: 'check' })}
+            >
+              {t('Check now')}
+            </Button>
+            <Button
+              type='button'
+              variant='outline'
               size='sm'
               disabled={busy || !props.enabled}
-              onClick={() => setConfirming(removal)}
+              onClick={() => send.mutate({ action: 'apply' })}
             >
-              {t('Confirm removals')}
+              {t('Apply now')}
+            </Button>
+            {openAlerts.length > 0 && (
+              <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                disabled={busy}
+                onClick={() => send.mutate({ action: 'acknowledge_alerts' })}
+              >
+                {t('Acknowledge alerts')}
+              </Button>
+            )}
+            <Button
+              type='button'
+              variant='outline'
+              size='sm'
+              disabled={busy}
+              onClick={() => send.mutate({ action: 'test_notify' })}
+            >
+              {t('Send a test email')}
             </Button>
           </div>
+          {!props.enabled && (
+            <p className='text-muted-foreground text-sm'>
+              {t(
+                'Apply now and Confirm removals need Allow changes to be on and saved.'
+              )}
+            </p>
+          )}
+          {waiting && (
+            <p className='text-muted-foreground flex items-center gap-2 text-sm'>
+              <Spinner aria-hidden='true' />
+              {t('Waiting for the price sync service…')}
+            </p>
+          )}
+          {timedOut && (
+            <p className='text-destructive text-sm'>
+              {t(
+                'The price sync service did not answer within two minutes. Check that it is running.'
+              )}
+            </p>
+          )}
+          {!waiting && lastCommand && (
+            <p className='text-muted-foreground text-sm'>
+              {t('Last request ({{time}}): {{result}}', {
+                time: formatTimestampToDate(lastCommand.done_at),
+                result: priceSyncCommandResultText(t, lastCommand),
+              })}
+            </p>
+          )}
+
+          {report && report.alerts.length > 0 && (
+            <ul className='flex flex-col gap-2' aria-label={t('Alerts')}>
+              {report.alerts.map((alert) => (
+                <li key={alert.key} className='flex items-start gap-2 text-sm'>
+                  <StatusBadge
+                    variant={alert.acknowledged ? 'neutral' : 'warning'}
+                    label={alert.acknowledged ? t('Acknowledged') : t('Alert')}
+                    className='shrink-0'
+                  />
+                  <span>
+                    {priceSyncAlertText(t, alert)}
+                    <span className='text-muted-foreground'>
+                      {' · '}
+                      {formatTimestampToDate(alert.since)}
+                    </span>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {report?.removals.map((removal) => (
+            <div
+              key={`${removal.channel_id}-${removal.id}`}
+              className='flex flex-col gap-2 rounded-md border p-3'
+            >
+              <p className='text-sm'>
+                {t(
+                  'Channel {{channel}} would lose these models at once. So many removals in one go can mean the upstream is having trouble, so they wait for you:',
+                  { channel: removal.channel_id }
+                )}
+              </p>
+              <ul className='text-muted-foreground text-sm'>
+                {removal.items.map((item) => (
+                  <li key={item.model}>
+                    {t('{{model}} ({{reason}})', {
+                      model: item.model,
+                      reason: priceSyncReasonText(t, item.reason),
+                    })}
+                  </li>
+                ))}
+              </ul>
+              <div>
+                <Button
+                  type='button'
+                  variant='destructive'
+                  size='sm'
+                  disabled={busy || !props.enabled}
+                  onClick={() => setConfirming(removal)}
+                >
+                  {t('Confirm removals')}
+                </Button>
+              </div>
+            </div>
+          ))}
+          <ConfirmDialog
+            open={confirming !== null}
+            onOpenChange={(open) => {
+              if (!open) setConfirming(null)
+            }}
+            title={t('Remove these models from synced channels?')}
+            desc={t(
+              'The service removes exactly the models listed. If the list has changed by then, it removes nothing and asks again.'
+            )}
+            destructive
+            confirmText={t('Confirm removals')}
+            isLoading={send.isPending}
+            handleConfirm={() =>
+              confirming &&
+              send.mutate({
+                action: 'confirm_removals',
+                removal_id: confirming.id,
+              })
+            }
+          />
         </div>
-      ))}
-      <ConfirmDialog
-        open={confirming !== null}
-        onOpenChange={(open) => {
-          if (!open) setConfirming(null)
-        }}
-        title={t('Remove these models from synced channels?')}
-        desc={t(
-          'The service removes exactly the models listed. If the list has changed by then, it removes nothing and asks again.'
-        )}
-        destructive
-        confirmText={t('Confirm removals')}
-        isLoading={send.isPending}
-        handleConfirm={() =>
-          confirming &&
-          send.mutate({ action: 'confirm_removals', removal_id: confirming.id })
-        }
-      />
+      </SettingsCard>
 
-      {report && (
-        <UpstreamPriceSyncAdmission
-          report={report}
-          busy={busy}
-          onAcceptDrop={(upstreamId) =>
-            send.mutate({ action: 'accept_drop', upstream_id: upstreamId })
-          }
-        />
+      {report && report.upstreams.length > 0 && (
+        <SettingsCard
+          title={t('Upstream groups')}
+          description={t(
+            'For each group of each upstream: whether it is resold here, and why not.'
+          )}
+          className='shadow-none'
+        >
+          <UpstreamPriceSyncAdmission
+            report={report}
+            busy={busy}
+            onAcceptDrop={(upstreamId) =>
+              send.mutate({ action: 'accept_drop', upstream_id: upstreamId })
+            }
+          />
+        </SettingsCard>
       )}
-      {report && <UpstreamPriceSyncChannels report={report} />}
-
+      {report && report.channels.length > 0 && (
+        <SettingsCard title={t('Channel status')} className='shadow-none'>
+          <UpstreamPriceSyncChannels report={report} />
+        </SettingsCard>
+      )}
       {report && report.history.length > 0 && (
-        <div className='flex flex-col gap-1'>
-          <div className='text-sm font-medium'>{t('Recent changes')}</div>
+        <SettingsCard title={t('Recent changes')} className='shadow-none'>
           <ul className='text-muted-foreground text-sm'>
             {report.history.slice(0, HISTORY_SHOWN).map((entry) => (
               <li
@@ -320,8 +342,8 @@ export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
               </li>
             ))}
           </ul>
-        </div>
+        </SettingsCard>
       )}
-    </div>
+    </>
   )
 }

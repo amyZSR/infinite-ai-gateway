@@ -61,7 +61,6 @@ export function UpstreamPriceSyncNotify(props: UpstreamPriceSyncNotifyProps) {
 
   return (
     <div className='flex flex-col gap-3'>
-      <div className='text-sm font-medium'>{t('Email notices')}</div>
       <SettingsFormGrid>
         <FormField
           control={props.form.control}
@@ -72,7 +71,7 @@ export function UpstreamPriceSyncNotify(props: UpstreamPriceSyncNotifyProps) {
                 <FormLabel>{t('Send email notices')}</FormLabel>
                 <FormDescription>
                   {t(
-                    'The service mails what it changed and every alert, through Resend with its own sending key (set below, after saving). The same alert is mailed once, and again when it is over. Without email, alerts go through the healthchecks.io check.'
+                    'The service mails what it changed and every alert, through Resend with its own sending key (set in Credentials of the service, after saving). The same alert is mailed once, and again when it is over. Without email, alerts go through the healthchecks.io check.'
                   )}
                 </FormDescription>
               </SettingsSwitchContent>

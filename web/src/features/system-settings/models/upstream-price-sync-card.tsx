@@ -25,24 +25,13 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
-import {
-  Form,
-  FormControl,
-  FormDescription,
-  FormField,
-  FormLabel,
-} from '@/components/ui/form'
-import { Switch } from '@/components/ui/switch'
+import { Form } from '@/components/ui/form'
 import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { getSystemOptions } from '../api'
-import {
-  SettingsForm,
-  SettingsFormGrid,
-  SettingsSwitchContent,
-  SettingsSwitchItem,
-} from '../components/settings-form-layout'
+import { SettingsCard } from '../components/settings-card'
+import { SettingsForm } from '../components/settings-form-layout'
 import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useUpdateOption } from '../hooks/use-update-option'
@@ -56,8 +45,9 @@ import {
 } from './lib/upstream-price-sync'
 import { UpstreamPriceSyncCredentials } from './upstream-price-sync-credentials'
 import { UpstreamPriceSyncNotify } from './upstream-price-sync-notify'
-import { PriceSyncNumberField } from './upstream-price-sync-number-field'
 import { UpstreamPriceSyncReport } from './upstream-price-sync-report'
+import { UpstreamPriceSyncRules } from './upstream-price-sync-rules'
+import { UpstreamPriceSyncSwitches } from './upstream-price-sync-switches'
 import { UpstreamPriceSyncSyncedChannels } from './upstream-price-sync-synced-channels'
 import { UpstreamPriceSyncTemplate } from './upstream-price-sync-template'
 import { UpstreamPriceSyncUpstreams } from './upstream-price-sync-upstreams'
@@ -146,6 +136,11 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
     }
   }
 
+  const submit = form.handleSubmit(onSubmit)
+
+  // The page is a column of cards. The credentials sit right under the
+  // upstreams, whose tokens they hold, between the two parts of the form:
+  // they are saved on their own, outside it.
   return (
     <SettingsSection title={t('Upstream Price Sync')}>
       <p className='text-muted-foreground text-sm'>
@@ -165,154 +160,55 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
         </Alert>
       )}
       <Form {...form}>
-        <SettingsForm onSubmit={form.handleSubmit(onSubmit)}>
-          <SettingsPageFormActions
-            onSave={form.handleSubmit(onSubmit)}
-            isSaving={saving}
-          />
-          <FormField
-            control={form.control}
-            name='enabled'
-            render={({ field }) => (
-              <SettingsSwitchItem>
-                <SettingsSwitchContent>
-                  <FormLabel>{t('Allow changes')}</FormLabel>
-                  <FormDescription>
-                    {t(
-                      'Off, the service only checks and reports what it would change. On, it applies the changes of channels that are not locked, and of the others when you click Apply now. Models whose upstream price cannot be copied leave synced channels whenever this is on.'
-                    )}
-                  </FormDescription>
-                </SettingsSwitchContent>
-                <FormControl>
-                  <Switch
-                    checked={field.value}
-                    onCheckedChange={field.onChange}
-                  />
-                </FormControl>
-              </SettingsSwitchItem>
+        <SettingsPageFormActions onSave={submit} isSaving={saving} />
+        <SettingsForm onSubmit={submit} className='gap-y-4'>
+          <UpstreamPriceSyncSwitches form={form} />
+          <UpstreamPriceSyncRules form={form} />
+          <SettingsCard
+            title={t('Upstreams')}
+            description={t(
+              'New API instances whose groups are resold. Synced channels find their upstream by its address. With an access token (set below, after saving), the service reads the prices and group ratios your account really pays, and can create a channel for each group it can resell.'
             )}
+            className='shadow-none'
+          >
+            <UpstreamPriceSyncUpstreams form={form} />
+          </SettingsCard>
+        </SettingsForm>
+        <SettingsCard
+          title={t('Credentials of the service')}
+          description={t(
+            'They go to a file only the service reads; the console shows only their last characters.'
+          )}
+          className='shadow-none'
+        >
+          <UpstreamPriceSyncCredentials
+            upstreams={props.defaultValues.upstreams}
           />
-          <FormField
-            control={form.control}
-            name='locked'
-            render={({ field }) => (
-              <SettingsSwitchItem>
-                <SettingsSwitchContent>
-                  <FormLabel>{t('Global lock')}</FormLabel>
-                  <FormDescription>
-                    {t(
-                      'Locks every channel at once: the service keeps reading the upstreams and lists the changes it would make, and makes them once the lock is off. Apply now still writes.'
-                    )}
-                  </FormDescription>
-                </SettingsSwitchContent>
-                <FormControl>
-                  <Switch
-                    checked={field.value}
-                    onCheckedChange={field.onChange}
-                  />
-                </FormControl>
-              </SettingsSwitchItem>
+        </SettingsCard>
+        <SettingsForm onSubmit={submit} className='gap-y-4'>
+          <SettingsCard
+            title={t('New channels')}
+            description={t(
+              'Channels created for upstream groups are named after the upstream and the group, serve a group of the same name, and are listed in the synced channels below, where they can be locked or given their own markup.'
             )}
-          />
-          <FormField
-            control={form.control}
-            name='sync_metadata'
-            render={({ field }) => (
-              <SettingsSwitchItem>
-                <SettingsSwitchContent>
-                  <FormLabel>{t('Sync model details')}</FormLabel>
-                  <FormDescription>
-                    {t(
-                      'Copies the description, icon, tags and vendor of the models in unlocked synced channels from the upstream to Models. Details the upstream leaves empty stay as they are.'
-                    )}
-                  </FormDescription>
-                </SettingsSwitchContent>
-                <FormControl>
-                  <Switch
-                    checked={field.value}
-                    onCheckedChange={field.onChange}
-                  />
-                </FormControl>
-              </SettingsSwitchItem>
+            className='shadow-none'
+          >
+            <UpstreamPriceSyncTemplate form={form} />
+          </SettingsCard>
+          <SettingsCard title={t('Email notices')} className='shadow-none'>
+            <UpstreamPriceSyncNotify form={form} />
+          </SettingsCard>
+          <SettingsCard
+            title={t('Synced channels')}
+            description={t(
+              "Each channel's key is a token of one upstream group, and the channel's own group gets the ratio. An empty markup uses the default markup. A locked channel keeps its models and ratio until you click Apply now; models whose upstream price cannot be copied still leave it. A ratio limit only raises an alert, 0 means no limit."
             )}
-          />
-
-          <SettingsFormGrid>
-            <PriceSyncNumberField
-              form={form}
-              name='default_markup'
-              label={t('Default markup')}
-              description={t(
-                'For synced channels that set no markup, including the channels the service creates.'
-              )}
-              step='0.01'
-              min={1}
-            />
-            <PriceSyncNumberField
-              form={form}
-              name='min_margin'
-              label={t('Minimum margin')}
-              description={t(
-                'Every markup must be at least 1 plus this, so 0.05 keeps 5% above the upstream cost. Markups that would not keep it cannot be saved.'
-              )}
-              step='0.01'
-            />
-            <PriceSyncNumberField
-              form={form}
-              name='max_drop_ratio'
-              label={t('Pause an upstream whose groups or models drop by')}
-              description={t(
-                'A share from 0 to 1 between two reads. Its channels wait until the counts recover or you accept the change. 0 turns this off.'
-              )}
-              step='0.05'
-            />
-            <PriceSyncNumberField
-              form={form}
-              name='max_removal_ratio'
-              label={t(
-                'Pause a channel that would lose more of its models than'
-              )}
-              description={t(
-                'A share from 0 to 1 in one round. The removals wait until you confirm them. 0 turns this off.'
-              )}
-              step='0.05'
-            />
-            <PriceSyncNumberField
-              form={form}
-              name='poll_seconds'
-              label={t('Change check interval (seconds)')}
-              description={t(
-                'How often the service asks whether settings, ratios or prices here changed. 5 to 600.'
-              )}
-              min={5}
-            />
-            <PriceSyncNumberField
-              form={form}
-              name='upstream_seconds'
-              label={t('Upstream read interval (seconds)')}
-              description={t(
-                'How often the upstream prices are read. 60 to 86400.'
-              )}
-              min={60}
-            />
-            <PriceSyncNumberField
-              form={form}
-              name='full_seconds'
-              label={t('Full check interval (seconds)')}
-              description={t(
-                'The longest the service goes without reading everything here. 600 to 604800.'
-              )}
-              min={600}
-            />
-          </SettingsFormGrid>
-
-          <UpstreamPriceSyncUpstreams form={form} />
-          <UpstreamPriceSyncTemplate form={form} />
-          <UpstreamPriceSyncNotify form={form} />
-          <UpstreamPriceSyncSyncedChannels form={form} />
+            className='shadow-none'
+          >
+            <UpstreamPriceSyncSyncedChannels form={form} />
+          </SettingsCard>
         </SettingsForm>
       </Form>
-      <UpstreamPriceSyncCredentials upstreams={props.defaultValues.upstreams} />
       <UpstreamPriceSyncReport
         report={props.report}
         enabled={props.defaultValues.enabled}

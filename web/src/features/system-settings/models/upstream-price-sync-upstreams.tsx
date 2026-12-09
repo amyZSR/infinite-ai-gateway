@@ -72,12 +72,6 @@ export function UpstreamPriceSyncUpstreams(
 
   return (
     <div className='flex flex-col gap-3'>
-      <div className='text-sm font-medium'>{t('Upstreams')}</div>
-      <p className='text-muted-foreground text-sm'>
-        {t(
-          'New API instances whose groups are resold. Synced channels find their upstream by its address. With an access token (set below, after saving), the service reads the prices and group ratios your account really pays, and can create a channel for each group it can resell.'
-        )}
-      </p>
       {rows.fields.length === 0 && (
         <p className='text-muted-foreground text-sm'>
           {t(

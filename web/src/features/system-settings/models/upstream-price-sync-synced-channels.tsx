@@ -108,12 +108,6 @@ export function UpstreamPriceSyncSyncedChannels(
 
   return (
     <div className='flex flex-col gap-2'>
-      <div className='text-sm font-medium'>{t('Synced channels')}</div>
-      <p className='text-muted-foreground text-sm'>
-        {t(
-          "Each channel's key is a token of one upstream group, and the channel's own group gets the ratio. An empty markup uses the default markup. A locked channel keeps its models and ratio until you click Apply now; models whose upstream price cannot be copied still leave it. A ratio limit only raises an alert, 0 means no limit."
-        )}
-      </p>
       {rows.fields.length === 0 ? (
         <p className='text-muted-foreground text-sm'>
           {t('No channels are synced yet.')}

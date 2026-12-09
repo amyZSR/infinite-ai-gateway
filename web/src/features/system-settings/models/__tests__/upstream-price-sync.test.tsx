@@ -456,6 +456,35 @@ describe('Upstream price sync settings', () => {
   })
 })
 
+describe('Upstream price sync layout', () => {
+  it('shows each part as a titled card, with the credentials right under the upstreams they belong to', () => {
+    renderPriceSync()
+
+    const titles = [
+      'Switches',
+      'Markup and margin',
+      'Safety pauses',
+      'Check intervals',
+      'Upstreams',
+      'Credentials of the service',
+      'New channels',
+      'Email notices',
+      'Synced channels',
+      'Sync report',
+      'Upstream groups',
+      'Channel status',
+    ].map((title) =>
+      screen.getByText(title, { selector: '[data-slot=card-title]' })
+    )
+    for (const [index, title] of titles.slice(1).entries()) {
+      expect(
+        titles[index].compareDocumentPosition(title) &
+          Node.DOCUMENT_POSITION_FOLLOWING
+      ).toBeTruthy()
+    }
+  })
+})
+
 describe('Upstream price sync report', () => {
   it('shows an alert in words', () => {
     renderPriceSync()
