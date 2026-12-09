@@ -291,11 +291,8 @@ func enforceAccessTokenRoute(c *gin.Context, lookup *accessTokenLookup, abort bo
 	rule, declared := AccessTokenRouteRule(key)
 	code, reason := "", ""
 	var message *common.Message
-	// An internal-only token is refused unless the client address, as resolved
-	// through the trusted proxies, is a loopback or private one.
-	clientIP := net.ParseIP(c.ClientIP())
 	switch {
-	case lookup.token != nil && lookup.token.InternalOnly && (clientIP == nil || !(clientIP.IsLoopback() || clientIP.IsPrivate())):
+	case lookup.token != nil && lookup.token.InternalOnly && !requestFromInsideServer(c):
 		code, reason, message = "ACCESS_TOKEN_INTERNAL_ONLY", "internal_only", common.NewMessage("This access token can only be used from inside the server")
 	case declared && rule.kind == accessTokenRuleSession:
 		code, reason, message = "AUTH_SESSION_REQUIRED", "session_required", common.NewMessage(accessTokenSessionRequiredMsg)
@@ -304,6 +301,8 @@ func enforceAccessTokenRoute(c *gin.Context, lookup *accessTokenLookup, abort bo
 	case !declared:
 		common.SysError(common.LogText("access token route is not declared: %s", key))
 		code, reason, message = "ACCESS_TOKEN_ROUTE_UNDECLARED", "route_undeclared", common.NewMessage("Unauthorized, insufficient privileges")
+	case lookup.token.InternalOnly && !priceSyncTokenMayCall(c):
+		code, reason, message = "ACCESS_TOKEN_INTERNAL_ONLY", "internal_only_change", common.NewMessage("This access token cannot make this change")
 	case rule.kind == accessTokenRuleAny, service.AccessTokenScopeGranted(lookup.token.GetScopes(), rule.scope):
 		return true
 	default:

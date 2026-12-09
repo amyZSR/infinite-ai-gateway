@@ -111,8 +111,9 @@ export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
   const openAlerts = report?.alerts.filter((alert) => !alert.acknowledged) ?? []
   const busy = waiting || send.isPending
   let mode = t('Report only')
-  if (report?.enabled)
+  if (report?.enabled) {
     mode = report.locked ? t('Locked') : t('Applying changes')
+  }
 
   return (
     <div className='flex flex-col gap-4 border-t pt-4'>

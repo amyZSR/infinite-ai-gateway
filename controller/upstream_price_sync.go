@@ -89,6 +89,10 @@ func UpdateUpstreamPriceSyncCredentials(c *gin.Context) {
 		return
 	}
 	status, changes, err := service.UpdatePriceSyncCredentials(update)
+	if errors.Is(err, service.ErrPriceSyncUpstreamUnsaved) {
+		common.ApiErrorT(c, "Save the upstream before entering its token")
+		return
+	}
 	if err != nil {
 		writePriceSyncCredentialsError(c, err)
 		return
@@ -98,10 +102,10 @@ func UpdateUpstreamPriceSyncCredentials(c *gin.Context) {
 }
 
 // GenerateUpstreamPriceSyncToken replaces the service's access token: a new
-// internal-only token with the service's fixed grant, handed to the service
-// in the credentials file and never shown. The security proof is the one for
-// creating that grant without an expiry; the token made expires in 30 days
-// and is replaced automatically before then, a narrower grant than verified.
+// internal-only token with the service's fixed grant and a 30-day life,
+// handed to the service in the credentials file and never shown. The
+// security proof has a scope of its own, which serves no other token, and
+// covers revoking the token replaced.
 func GenerateUpstreamPriceSyncToken(c *gin.Context) {
 	identity, ok := requireBrowserSession(c)
 	if !ok {
@@ -116,12 +120,7 @@ func GenerateUpstreamPriceSyncToken(c *gin.Context) {
 		writeAccessTokenError(c, http.StatusBadRequest, "ACCESS_TOKEN_SCOPE_FORBIDDEN", "You cannot grant one or more of these permissions.")
 		return
 	}
-	proofContext, err := common.Marshal(service.AccessTokenGenerateContext{Scopes: scopes, ExpiresAt: 0})
-	if err != nil {
-		writeSecurityOperationError(c, err)
-		return
-	}
-	if middleware.RequireSecurityProof(c, service.VerificationOperation{Scope: service.VerificationScopeAccessTokenGenerate, Context: proofContext}) == nil {
+	if middleware.RequireSecurityProof(c, service.VerificationOperation{Scope: service.VerificationScopePriceSyncTokenGenerate}) == nil {
 		return
 	}
 	change, err := service.MintPriceSyncToken(identity.UserID)
@@ -142,11 +141,16 @@ func GenerateUpstreamPriceSyncToken(c *gin.Context) {
 		"internal_only": true,
 	})
 	if change.Replaced != nil {
-		recordUserSecurityAudit(c, change.Replaced.UserId, "access_token.revoke", map[string]any{
+		params := map[string]any{
 			"token_id":  change.Replaced.Id,
 			"name":      change.Replaced.Name,
 			"token_ref": change.Replaced.TokenHash,
-		})
+		}
+		// Recorded for the administrator who replaced it, naming its owner.
+		if change.Replaced.UserId != identity.UserID {
+			params["target_user_id"] = change.Replaced.UserId
+		}
+		recordUserSecurityAudit(c, identity.UserID, "access_token.revoke", params)
 	}
 	status, err := service.GetPriceSyncCredentialsStatus()
 	if err != nil {

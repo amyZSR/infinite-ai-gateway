@@ -314,7 +314,105 @@ describe('Upstream price sync settings', () => {
     await user.type(screen.getByLabelText('Markup'), '1.5')
     await user.click(screen.getByRole('button', { name: 'Save Changes' }))
 
-    await waitFor(() => expect(api.get).toHaveBeenCalledWith('/api/option/'))
+    await waitFor(() =>
+      expect(api.get).toHaveBeenCalledWith('/api/option/', {
+        disableDuplicate: true,
+      })
+    )
+    expect(request).not.toHaveBeenCalled()
+    // The list now shows the channel the service added.
+    expect(await screen.findAllByLabelText('Markup')).toHaveLength(2)
+  })
+
+  it('writes no channels when the stored list cannot be read', async () => {
+    vi.mocked(api.get).mockImplementation(async () => ({
+      data: { success: false, message: 'Database is busy' },
+    }))
+    const request = vi.spyOn(api, 'put')
+    const user = renderPriceSync()
+
+    await user.clear(screen.getByLabelText('Markup'))
+    await user.type(screen.getByLabelText('Markup'), '1.5')
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() =>
+      expect(api.get).toHaveBeenCalledWith('/api/option/', {
+        disableDuplicate: true,
+      })
+    )
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it('keeps the edits not saved yet when a save stops halfway', async () => {
+    let refresh: (settings: PriceSyncSettings) => void = () => undefined
+    function Refetching() {
+      const [settings, setSettings] = useState(SYNCED)
+      refresh = setSettings
+      return <PriceSyncFixture settings={settings} report={REPORT} />
+    }
+    const request = vi
+      .spyOn(api, 'put')
+      .mockImplementationOnce(async () => {
+        // The stored settings refresh after each key saved.
+        refresh({ ...SYNCED, default_markup: 1.4 })
+        return { data: { success: true } }
+      })
+      .mockResolvedValueOnce({
+        data: { success: false, message: 'The channels were not saved' },
+      })
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    })
+    render(
+      <QueryClientProvider client={client}>
+        <Refetching />
+      </QueryClientProvider>
+    )
+    const user = userEvent.setup()
+
+    await user.clear(screen.getByLabelText('Default markup'))
+    await user.type(screen.getByLabelText('Default markup'), '1.4')
+    await user.clear(screen.getByLabelText('Markup'))
+    await user.type(screen.getByLabelText('Markup'), '1.5')
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(2))
+    expect(savedOptions(request)).toEqual([
+      'upstream_price_sync.default_markup',
+      'upstream_price_sync.channels',
+    ])
+    expect(screen.getByLabelText('Markup')).toHaveValue(1.5)
+  })
+
+  it('refuses an upstream reached over plain http from outside the server', async () => {
+    const request = vi.spyOn(api, 'put')
+    const user = renderPriceSync()
+
+    await user.clear(screen.getByLabelText('Address'))
+    await user.type(screen.getByLabelText('Address'), 'http://upstream.example')
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    expect(
+      await screen.findByText('Enter an https address without a trailing slash')
+    ).toBeInTheDocument()
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it('refuses a sender that is not an email address', async () => {
+    const request = vi.spyOn(api, 'put')
+    const user = renderPriceSync()
+
+    await user.type(screen.getByLabelText('Sender'), 'Price Sync')
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    expect(
+      await screen.findByText(
+        'The sender must be an email address, optionally with a name'
+      )
+    ).toBeInTheDocument()
     expect(request).not.toHaveBeenCalled()
   })
 
@@ -425,6 +523,53 @@ describe('Upstream price sync report', () => {
       action: 'accept_drop',
       upstream_id: 'main',
     })
+  })
+
+  it('reads a report of the service from before this version without inventing counts', () => {
+    const old = parsePriceSyncReport(
+      JSON.stringify({
+        version: 1,
+        upstreams: [{ url: 'https://upstream.example', ok: true }],
+        removals: [{ id: 'r', channel_id: 3, total: 2 }],
+      })
+    )
+    renderPriceSync(SYNCED, old)
+
+    expect(screen.getByText('- groups, - models')).toBeInTheDocument()
+  })
+
+  it('tells how to accept the drop of an upstream that is not listed', () => {
+    const report = parsePriceSyncReport(
+      JSON.stringify({
+        version: 2,
+        upstreams: [
+          {
+            id: null,
+            name: null,
+            url: 'https://legacy.example',
+            ok: false,
+            code: 'upstream_dropped',
+            has_token: false,
+            drop: {
+              groups_from: 10,
+              groups_to: 2,
+              models_from: 50,
+              models_to: 5,
+            },
+          },
+        ],
+      })
+    )
+    renderPriceSync(SYNCED, report)
+
+    expect(
+      screen.getByText(
+        'To accept the change, add this address to the upstreams first.'
+      )
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Accept the change' })
+    ).not.toBeInTheDocument()
   })
 
   it('keeps Apply now unavailable while changes are turned off', () => {

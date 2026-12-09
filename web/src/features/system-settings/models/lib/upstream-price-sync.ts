@@ -58,6 +58,64 @@ const BASE_URL_PATTERN = /^https?:\/\/[^\s/?#@]+(\/[^\s?#]*[^\s/?#])?$/
 
 const trimmed = (value: string) => value.trim() === value
 
+// validGroupName is the server's rule for group names: 1 to 64 characters,
+// no spaces at either end, no commas (channels list their groups with commas).
+export function validGroupName(value: string): boolean {
+  return (
+    value !== '' &&
+    trimmed(value) &&
+    [...value].length <= 64 &&
+    !value.includes(',')
+  )
+}
+
+// insideServer reports a host on the server's own network: a name without
+// dots (a compose service) or a loopback or private address.
+function insideServer(hostname: string): boolean {
+  const host = hostname.replaceAll(/^\[|\]$/g, '').toLowerCase()
+  if (!host.includes('.') && !host.includes(':')) return true
+  const ipv4 = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(host)
+  if (ipv4) {
+    const first = Number(ipv4[1])
+    const second = Number(ipv4[2])
+    return (
+      first === 10 ||
+      first === 127 ||
+      (first === 172 && second >= 16 && second <= 31) ||
+      (first === 192 && second === 168)
+    )
+  }
+  return host === '::1' || /^f[cd]/.test(host)
+}
+
+// validBaseUrl is the server's rule for upstream addresses: the service sends
+// the upstream's token there, so https, or http only inside the server.
+function validBaseUrl(value: string): boolean {
+  if (!BASE_URL_PATTERN.test(value)) return false
+  if (value.startsWith('https://')) return true
+  try {
+    return insideServer(new URL(value).hostname)
+  } catch {
+    return false
+  }
+}
+
+// The sender, as the server parses it: an address, optionally with a name.
+const SENDER_PATTERN = /^(?:[^<>@]*<[^\s<>@]+@[^\s<>@]+>|[^\s<>@]+@[^\s<>@]+)$/
+
+// splitGroups reads a comma-separated list of group names. Only ASCII commas
+// and line breaks separate them: a group name may hold a Chinese comma.
+export function splitGroups(value: string): string[] {
+  return [
+    ...new Set(
+      value
+        .split(/[,\n]/)
+        .map((item) => item.trim())
+        .filter(Boolean)
+    ),
+  ]
+}
+
 const upstreamSchema = z.object({
   id: z
     .string()
@@ -70,13 +128,15 @@ const upstreamSchema = z.object({
   base_url: z
     .string()
     .max(256, 'The address is at most 256 characters')
-    .regex(
-      BASE_URL_PATTERN,
-      'Enter an http or https address without a trailing slash'
-    ),
+    .refine(validBaseUrl, {
+      message: 'Enter an https address without a trailing slash',
+    }),
   enabled: z.boolean(),
   auto_create: z.boolean(),
-  user_id: z.number().int().min(0, 'The user ID must be 0 or more'),
+  user_id: z
+    .number()
+    .int('Enter a whole number')
+    .min(0, 'The user ID must be 0 or more'),
   group_prefix: z
     .string()
     .max(32, 'The group prefix is at most 32 characters')
@@ -84,7 +144,11 @@ const upstreamSchema = z.object({
       message: 'No commas or spaces at either end',
     }),
   // Comma-separated in the form, a list once saved.
-  excluded_groups: z.string(),
+  excluded_groups: z
+    .string()
+    .refine((value) => splitGroups(value).every(validGroupName), {
+      message: 'Each excluded group is a group name of up to 64 characters',
+    }),
 })
 
 const channelSchema = z.object({
@@ -95,8 +159,9 @@ const channelSchema = z.object({
     .string()
     .min(1, 'Enter the upstream group')
     .max(64, 'The upstream group name is at most 64 characters')
-    .refine((value) => trimmed(value) && !value.includes(','), {
-      message: 'Remove the leading and trailing spaces',
+    .refine(trimmed, { message: 'Remove the leading and trailing spaces' })
+    .refine((value) => !value.includes(','), {
+      message: 'Group names cannot contain commas',
     }),
   // 0 uses the default markup.
   markup: z
@@ -117,7 +182,7 @@ function isGroupTypes(value: unknown): value is Record<string, number> {
     !Array.isArray(value) &&
     Object.entries(value).every(
       ([group, type]) =>
-        group.trim() !== '' && Number.isInteger(type) && Number(type) > 0
+        validGroupName(group) && Number.isInteger(type) && Number(type) > 0
     )
   )
 }
@@ -198,7 +263,13 @@ export const priceSyncSettingsSchema = z
         .int('Enter a whole number')
         .min(0, 'From 0 to 1440 minutes')
         .max(1440, 'From 0 to 1440 minutes'),
-      from: z.string().max(256, 'The sender is at most 256 characters'),
+      from: z
+        .string()
+        .max(256, 'The sender is at most 256 characters')
+        .refine((value) => value === '' || SENDER_PATTERN.test(value), {
+          message:
+            'The sender must be an email address, optionally with a name',
+        }),
     }),
     channels: z.array(channelSchema),
   })
@@ -459,7 +530,7 @@ export function priceSyncOptionValues(
         ...(upstream.group_prefix
           ? { group_prefix: upstream.group_prefix }
           : {}),
-        excluded_groups: splitList(upstream.excluded_groups),
+        excluded_groups: splitGroups(upstream.excluded_groups),
       }))
     ),
     [PRICE_SYNC_KEYS.auto_channel]: JSON.stringify({
@@ -569,6 +640,7 @@ export type PriceSyncAdmission = {
     | 'synced'
     | 'locked'
     | 'candidate'
+    | 'blocked'
     | 'adopt'
     | 'not_admitted'
     | 'excluded'
@@ -647,35 +719,28 @@ export function parsePriceSyncReport(raw: string): PriceSyncReport | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return null
   }
-  const report = value as Partial<PriceSyncReport> & {
-    removal?: {
-      id: string
-      items: Array<{ channel_id: number; model: string; reason: string }>
-    } | null
-  }
-  const removals = list<PriceSyncRemoval>(report.removals)
-  if (report.removal && Array.isArray(report.removal.items)) {
-    const legacy = report.removal
-    const byChannel = new Map<number, PriceSyncRemoval>()
-    for (const item of legacy.items) {
-      const entry = byChannel.get(item.channel_id) ?? {
-        id: legacy.id,
-        channel_id: item.channel_id,
-        total: 0,
-        items: [],
-      }
-      entry.items.push({ model: item.model, reason: item.reason })
-      byChannel.set(item.channel_id, entry)
-    }
-    removals.push(...byChannel.values())
-  }
+  // A report of a service from before brand.10 lacks some fields; the next
+  // report of the new service replaces it within a round.
+  const report = value as Partial<PriceSyncReport>
+  const removals = list<PriceSyncRemoval>(report.removals).map((removal) => ({
+    ...removal,
+    items: list<PriceSyncRemoval['items'][number]>(removal.items),
+  }))
   return {
     checked_at: Number(report.checked_at) || 0,
     upstream_checked_at: Number(report.upstream_checked_at) || 0,
     enabled: report.enabled === true,
     locked: report.locked === true,
     credentials: report.credentials ?? null,
-    upstreams: list<PriceSyncUpstreamState>(report.upstreams),
+    upstreams: list<PriceSyncUpstreamState>(report.upstreams).map(
+      (upstream) => ({
+        ...upstream,
+        groups: typeof upstream.groups === 'number' ? upstream.groups : null,
+        models: typeof upstream.models === 'number' ? upstream.models : null,
+        has_token: upstream.has_token === true,
+        drop: upstream.drop ?? null,
+      })
+    ),
     channels: list<PriceSyncChannelRow>(report.channels).map((row) => ({
       ...row,
       add: list(row.add),
@@ -718,7 +783,9 @@ export type PriceSyncCredentials = {
     active: boolean
   } | null
   token_scopes: string[]
-  upstream_tokens: Record<string, string>
+  // The last characters of each upstream's token, and the address it was
+  // entered for: the service sends it nowhere else.
+  upstream_tokens: Record<string, { hint: string; base_url: string }>
   resend_key: string
   recipients: string[]
 }
@@ -764,6 +831,12 @@ export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
     case 'no_base_url':
       return t('Channel {{channel}} has no API address', params)
     case 'upstream_unreachable':
+      if (params.message) {
+        return t(
+          'The upstream prices at {{url}} cannot be read: {{message}}',
+          params
+        )
+      }
       return t('The upstream prices at {{url}} cannot be read', params)
     case 'upstream_dropped':
       return t(
@@ -772,9 +845,26 @@ export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
       )
     case 'upstream_token_refused':
       return t(
-        'Upstream {{upstream}} refused its access token ({{message}}): prices are read as public data, and channels cannot be created. Set a new token',
+        'Upstream {{upstream}} refused its access token ({{message}}): its channels are held and no channel is created for it. Set a new token',
         params
       )
+    case 'upstream_token_unbound':
+      return t(
+        'The address of upstream {{upstream}} changed after its token was entered, so the token is not sent there and its channels are held. If the address is right, enter the token again',
+        params
+      )
+    case 'token_expiring':
+      return t(
+        'The access token of the service expires in {{days}} days and was not replaced automatically. Generate a new token',
+        params
+      )
+    case 'groups_not_admitted':
+      return t(
+        'No channel is created for these groups of upstream {{upstream}}: {{groups}}. They have no models, no model that can be priced here, or a name this site cannot use. If they are not for sale, exclude them',
+        params
+      )
+    case 'removal_needs_confirmation':
+      return t('Removals wait for your confirmation')
     case 'upstream_group_missing':
       return t(
         'The upstream no longer has group {{group}}; channel {{channel}} was left as it is',
@@ -914,6 +1004,8 @@ export function priceSyncIssueText(t: TFunction, issue: string) {
       return t('No API address')
     case 'upstream_unreachable':
       return t('Upstream unreachable')
+    case 'upstream_token':
+      return t('Upstream token not working')
     case 'upstream_group_missing':
       return t('Upstream group gone')
     case 'no_overlap':
@@ -973,6 +1065,11 @@ export function priceSyncAdmissionText(
       return t('Locked')
     case 'candidate':
       return t('Channel to be created')
+    case 'blocked':
+      if (entry.reason === 'channel_create_failed') {
+        return t('Blocked: the channel could not be created')
+      }
+      return t('Blocked: the relay key could not be created')
     case 'adopt':
       return t('Channel to be listed again')
     case 'excluded':
@@ -987,6 +1084,10 @@ export function priceSyncAdmissionText(
           return t('Not resold: no model can be priced here')
         case 'group_taken':
           return t('Not resold: the group has another channel')
+        case 'group_name':
+          return t('Not resold: the group name cannot be used here')
+        case 'removed':
+          return t('Not resold: its channel was taken off the synced channels')
         default:
           return t('Not resold')
       }

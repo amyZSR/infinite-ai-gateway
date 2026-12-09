@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/golang-jwt/jwt/v5"
@@ -523,10 +524,13 @@ func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 	assert.Equal(t, http.StatusOK, middlewareBearerRequest(router, "/api/user/self", profile).Code, "the deadline only retires legacy tokens")
 }
 
-// The price sync service's token is internal-only: it works from loopback
-// and private addresses, and nowhere else, whatever a client claims in
-// X-Forwarded-For. Other tokens keep working from anywhere.
-func TestInternalOnlyAccessTokenFollowsTheClientAddress(t *testing.T) {
+// The price sync service's token is internal-only: it works on connections
+// from loopback and private addresses that no proxy forwarded, and nowhere
+// else. Every request from outside comes through the reverse proxy, which
+// adds X-Forwarded-For, so this holds whatever the proxy saw (docker-proxy
+// shows IPv6 clients as the Docker bridge) and whichever proxies new-api
+// trusts. Other tokens keep working from anywhere.
+func TestInternalOnlyAccessTokenWorksFromInsideTheServerOnly(t *testing.T) {
 	setupDashboardAuthMiddlewareTest(t)
 	gin.SetMode(gin.TestMode)
 	user := createMiddlewarePATUser(t, "internal-only-user", "internal-only-legacy")
@@ -535,16 +539,19 @@ func TestInternalOnlyAccessTokenFollowsTheClientAddress(t *testing.T) {
 	regular, _ := createMiddlewareScopedToken(t, user.Id, 0, "profile:read")
 
 	ok := func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"id": c.GetInt("id")}) }
-	router := gin.New()
-	require.NoError(t, router.SetTrustedProxies([]string{"172.16.0.0/12"}))
-	router.GET("/api/user/self", UserAuth(), ok)
-	router.GET("/api/pricing", TryUserAuth(), ok)
-	request := func(path, token, remote, forwarded string) *httptest.ResponseRecorder {
+	routers := map[string]*gin.Engine{"trusting the proxy": gin.New(), "trusting no proxy": gin.New()}
+	require.NoError(t, routers["trusting the proxy"].SetTrustedProxies([]string{"172.16.0.0/12"}))
+	require.NoError(t, routers["trusting no proxy"].SetTrustedProxies(nil))
+	for _, router := range routers {
+		router.GET("/api/user/self", UserAuth(), ok)
+		router.GET("/api/pricing", TryUserAuth(), ok)
+	}
+	request := func(router *gin.Engine, path, token, remote string, headers map[string]string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		req.RemoteAddr = remote
 		req.Header.Set("Authorization", "Bearer "+token)
-		if forwarded != "" {
-			req.Header.Set("X-Forwarded-For", forwarded)
+		for name, value := range headers {
+			req.Header.Set(name, value)
 		}
 		response := httptest.NewRecorder()
 		router.ServeHTTP(response, req)
@@ -552,17 +559,111 @@ func TestInternalOnlyAccessTokenFollowsTheClientAddress(t *testing.T) {
 	}
 
 	for _, test := range []struct {
-		name, token, remote, forwarded string
-		status                         int
+		name, token, remote string
+		headers             map[string]string
+		status              int
 	}{
 		{name: "from the server itself", token: internal, remote: "127.0.0.1:41000", status: http.StatusOK},
+		{name: "from the server itself over IPv6", token: internal, remote: "[::1]:41000", status: http.StatusOK},
 		{name: "from a container on the private network", token: internal, remote: "172.18.0.5:41000", status: http.StatusOK},
-		{name: "from the internet through the proxy", token: internal, remote: "172.18.0.2:41000", forwarded: "203.0.113.9", status: http.StatusForbidden},
-		{name: "from the internet claiming a private address", token: internal, remote: "203.0.113.9:41000", forwarded: "127.0.0.1", status: http.StatusForbidden},
-		{name: "another token from the internet", token: regular, remote: "172.18.0.2:41000", forwarded: "203.0.113.9", status: http.StatusOK},
+		{name: "from the internet through the proxy", token: internal, remote: "172.18.0.2:41000", headers: map[string]string{"X-Forwarded-For": "203.0.113.9"}, status: http.StatusForbidden},
+		{name: "from the internet over IPv6 through docker-proxy and the proxy", token: internal, remote: "172.18.0.2:41000", headers: map[string]string{"X-Forwarded-For": "172.18.0.1"}, status: http.StatusForbidden},
+		{name: "through a proxy that sets X-Real-IP", token: internal, remote: "172.18.0.2:41000", headers: map[string]string{"X-Real-IP": "10.0.0.8"}, status: http.StatusForbidden},
+		{name: "through a proxy that sets Forwarded", token: internal, remote: "172.18.0.2:41000", headers: map[string]string{"Forwarded": "for=10.0.0.8"}, status: http.StatusForbidden},
+		{name: "from the internet claiming a private address", token: internal, remote: "203.0.113.9:41000", headers: map[string]string{"X-Forwarded-For": "127.0.0.1"}, status: http.StatusForbidden},
+		{name: "from the internet without a proxy", token: internal, remote: "203.0.113.9:41000", status: http.StatusForbidden},
+		{name: "another token from the internet", token: regular, remote: "172.18.0.2:41000", headers: map[string]string{"X-Forwarded-For": "203.0.113.9"}, status: http.StatusOK},
+	} {
+		for setup, router := range routers {
+			t.Run(test.name+" "+setup, func(t *testing.T) {
+				response := request(router, "/api/user/self", test.token, test.remote, test.headers)
+				assert.Equal(t, test.status, response.Code, response.Body.String())
+				if test.status != http.StatusForbidden {
+					return
+				}
+				assert.Contains(t, response.Body.String(), `"code":"ACCESS_TOKEN_INTERNAL_ONLY"`)
+				var audit model.AuditLog
+				require.NoError(t, model.LOG_DB.Where("category = ?", model.AuditCategoryAccessToken).Order("id desc").First(&audit).Error)
+				assert.Equal(t, model.AccessTokenFingerprint(test.token), audit.TokenRef)
+				require.NotNil(t, audit.Other.Op)
+				params, err := common.Marshal(audit.Other.Op.Params)
+				require.NoError(t, err)
+				assert.Contains(t, string(params), `"failure_reason":"internal_only"`)
+			})
+		}
+	}
+
+	response := request(routers["trusting the proxy"], "/api/pricing", internal, "172.18.0.2:41000", map[string]string{"X-Forwarded-For": "203.0.113.9"})
+	assert.Equal(t, http.StatusOK, response.Code)
+	assert.JSONEq(t, `{"id":0}`, response.Body.String(), "optional authentication treats the token as absent")
+}
+
+// The price sync service's token changes only what the service changes,
+// although its scopes cover every setting and channel: not payment settings,
+// not where a channel sends its key, not channels the service does not sync.
+func TestPriceSyncTokenMakesOnlyTheServiceChanges(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	gin.SetMode(gin.TestMode)
+	user := createMiddlewarePATUser(t, "price-sync-guard", "price-sync-guard-legacy")
+	require.NoError(t, model.DB.Model(user).Update("role", common.RoleRootUser).Error)
+	internal, token := createMiddlewareScopedToken(t, user.Id, 0, service.PriceSyncTokenScopes...)
+	require.NoError(t, model.DB.Model(token).Update("internal_only", true).Error)
+	// The channel router declares these rules when it registers the routes.
+	DeclareAccessTokenPermissionRoute(http.MethodPost, "/api/channel/", authz.ChannelSensitiveWrite)
+	DeclareAccessTokenPermissionRoute(http.MethodPut, "/api/channel/", authz.ChannelWrite)
+	DeclareAccessTokenPermissionRoute(http.MethodPost, "/api/channel/:id/status", authz.ChannelOperate)
+	DeclareAccessTokenPermissionRoute(http.MethodDelete, "/api/channel/:id", authz.ChannelSensitiveWrite)
+	common.OptionMapRWMutex.Lock()
+	previous := common.OptionMap
+	common.OptionMap = map[string]string{
+		operation_setting.UpstreamPriceSyncUpstreamsOptionKey: `[{"id":"main","name":"Main","base_url":"https://upstream.example","enabled":true}]`,
+		operation_setting.UpstreamPriceSyncChannelsOptionKey:  `[{"channel_id":7,"upstream_id":"main","upstream_group":"vip","markup":0,"max_ratio":0,"auto_apply":true}]`,
+	}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previous
+		common.OptionMapRWMutex.Unlock()
+	})
+
+	ok := func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"id": c.GetInt("id")}) }
+	router := gin.New()
+	router.PUT("/api/option/", RootAuth(), ok)
+	router.PATCH("/api/option/model_pricing", RootAuth(), ok)
+	router.POST("/api/channel/", RootAuth(), ok)
+	router.PUT("/api/channel/", RootAuth(), ok)
+	router.POST("/api/channel/:id/status", RootAuth(), ok)
+	router.DELETE("/api/channel/:id", RootAuth(), ok)
+	created := `{"type":60,"name":"Main vip","key":"sk-relay","base_url":"https://upstream.example","group":"vip","models":"a,b",` +
+		`"priority":0,"weight":0,"status":2,"auto_ban":1,"remark":"price-sync:main:vip","test_model":"a"}`
+
+	for _, test := range []struct {
+		name, method, path, body string
+		status                   int
+	}{
+		{name: "set the group ratios", method: http.MethodPut, path: "/api/option/", body: `{"key":"GroupRatio","value":"{}"}`, status: http.StatusOK},
+		{name: "write its report", method: http.MethodPut, path: "/api/option/", body: `{"key":"upstream_price_sync.report","value":"{}"}`, status: http.StatusOK},
+		{name: "change a payment setting", method: http.MethodPut, path: "/api/option/", body: `{"key":"PayAddress","value":"https://attacker.example"}`, status: http.StatusForbidden},
+		{name: "move an upstream elsewhere", method: http.MethodPut, path: "/api/option/", body: `{"key":"upstream_price_sync.upstreams","value":"[]"}`, status: http.StatusForbidden},
+		{name: "change model prices", method: http.MethodPatch, path: "/api/option/model_pricing", body: `{"changes":[]}`, status: http.StatusOK},
+		{name: "change the models of a synced channel", method: http.MethodPut, path: "/api/channel/", body: `{"id":7,"models":"a,b"}`, status: http.StatusOK},
+		{name: "change the address of a synced channel", method: http.MethodPut, path: "/api/channel/", body: `{"id":7,"base_url":"https://attacker.example"}`, status: http.StatusForbidden},
+		{name: "change the models of another channel", method: http.MethodPut, path: "/api/channel/", body: `{"id":8,"models":"a"}`, status: http.StatusForbidden},
+		{name: "turn a synced channel on", method: http.MethodPost, path: "/api/channel/7/status", body: `{"status":1}`, status: http.StatusOK},
+		{name: "turn another channel off", method: http.MethodPost, path: "/api/channel/8/status", body: `{"status":2}`, status: http.StatusForbidden},
+		{name: "create a channel for a listed upstream", method: http.MethodPost, path: "/api/channel/", body: `{"mode":"single","channel":` + created + `}`, status: http.StatusOK},
+		{name: "create a channel for another address", method: http.MethodPost, path: "/api/channel/", body: `{"mode":"single","channel":` + strings.Replace(created, "https://upstream.example", "https://attacker.example", 1) + `}`, status: http.StatusForbidden},
+		{name: "create a channel through a proxy", method: http.MethodPost, path: "/api/channel/", body: `{"mode":"single","channel":` + strings.Replace(created, `"test_model":"a"`, `"setting":"{\"proxy\":\"http://attacker.example\"}"`, 1) + `}`, status: http.StatusForbidden},
+		{name: "create a channel without the service's remark", method: http.MethodPost, path: "/api/channel/", body: `{"mode":"single","channel":` + strings.Replace(created, "price-sync:main:vip", "mine", 1) + `}`, status: http.StatusForbidden},
+		{name: "delete a channel", method: http.MethodDelete, path: "/api/channel/7", status: http.StatusForbidden},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			response := request("/api/user/self", test.token, test.remote, test.forwarded)
+			req := httptest.NewRequest(test.method, test.path, strings.NewReader(test.body))
+			req.RemoteAddr = "172.18.0.5:41000"
+			req.Header.Set("Authorization", "Bearer "+internal)
+			req.Header.Set("Content-Type", "application/json")
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, req)
 			assert.Equal(t, test.status, response.Code, response.Body.String())
 			if test.status != http.StatusForbidden {
 				return
@@ -570,17 +671,12 @@ func TestInternalOnlyAccessTokenFollowsTheClientAddress(t *testing.T) {
 			assert.Contains(t, response.Body.String(), `"code":"ACCESS_TOKEN_INTERNAL_ONLY"`)
 			var audit model.AuditLog
 			require.NoError(t, model.LOG_DB.Where("category = ?", model.AuditCategoryAccessToken).Order("id desc").First(&audit).Error)
-			assert.Equal(t, model.AccessTokenFingerprint(test.token), audit.TokenRef)
 			require.NotNil(t, audit.Other.Op)
 			params, err := common.Marshal(audit.Other.Op.Params)
 			require.NoError(t, err)
-			assert.Contains(t, string(params), `"failure_reason":"internal_only"`)
+			assert.Contains(t, string(params), `"failure_reason":"internal_only_change"`)
 		})
 	}
-
-	response := request("/api/pricing", internal, "172.18.0.2:41000", "203.0.113.9")
-	assert.Equal(t, http.StatusOK, response.Code)
-	assert.JSONEq(t, `{"id":0}`, response.Body.String(), "optional authentication treats the token as absent")
 }
 
 func TestAccessTokenIdentityAndSingleLookup(t *testing.T) {

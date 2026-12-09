@@ -44,10 +44,12 @@ import type {
 } from './lib/upstream-price-sync'
 
 // A new upstream gets an id that stays: its token and its synced channels
-// refer to it.
+// refer to it. getRandomValues works on consoles served over plain http,
+// where randomUUID does not exist.
 function newUpstream(): PriceSyncUpstream {
+  const bytes = crypto.getRandomValues(new Uint8Array(4))
   return {
-    id: `u-${crypto.randomUUID().slice(0, 8)}`,
+    id: `u-${Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')}`,
     name: '',
     base_url: '',
     enabled: true,

@@ -3,6 +3,7 @@ package operation_setting
 import (
 	"fmt"
 	"math"
+	"net"
 	"net/mail"
 	"net/url"
 	"regexp"
@@ -258,13 +259,43 @@ func validGroupName(name string) bool {
 	return name != "" && strings.TrimSpace(name) == name && utf8.RuneCountInString(name) <= 64 && !strings.Contains(name, ",")
 }
 
-// ValidUpstreamPriceSyncBaseURL accepts an http(s) address with a host, no
-// query, fragment or credentials, and no trailing slash.
+// ValidUpstreamPriceSyncBaseURL accepts an https address with a host, no
+// query, fragment or credentials, and no trailing slash. The service sends
+// the upstream's access token there, so plain http is accepted only for a
+// host on this server's own network: a name without dots (a compose
+// service) or a loopback or private address.
 func ValidUpstreamPriceSyncBaseURL(raw string) bool {
 	parsed, err := url.Parse(raw)
-	return err == nil && (parsed.Scheme == "https" || parsed.Scheme == "http") && parsed.Host != "" &&
-		parsed.User == nil && parsed.RawQuery == "" && parsed.Fragment == "" && !strings.HasSuffix(raw, "/") &&
-		strings.TrimSpace(raw) == raw && len(raw) <= 256
+	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" ||
+		strings.HasSuffix(raw, "/") || strings.TrimSpace(raw) != raw || len(raw) > 256 {
+		return false
+	}
+	if parsed.Scheme == "https" {
+		return true
+	}
+	host := parsed.Hostname()
+	ip := net.ParseIP(host)
+	return parsed.Scheme == "http" && ((ip != nil && (ip.IsLoopback() || ip.IsPrivate())) || (ip == nil && !strings.Contains(host, ".")))
+}
+
+// UpstreamPriceSyncUpstreams returns the stored upstreams.
+func UpstreamPriceSyncUpstreams() []UpstreamPriceSyncUpstream {
+	common.OptionMapRWMutex.RLock()
+	value := common.OptionMap[UpstreamPriceSyncUpstreamsOptionKey]
+	common.OptionMapRWMutex.RUnlock()
+	var upstreams []UpstreamPriceSyncUpstream
+	if value == "" || common.UnmarshalJsonStr(value, &upstreams) != nil {
+		return nil
+	}
+	return upstreams
+}
+
+// UpstreamPriceSyncChannelListed reports whether a channel is one of the
+// synced channels.
+func UpstreamPriceSyncChannelListed(channelID int) bool {
+	return slices.ContainsFunc(upstreamPriceSyncStoredChannels(), func(channel UpstreamPriceSyncChannel) bool {
+		return channel.ChannelID == channelID
+	})
 }
 
 // ValidUpstreamPriceSyncID accepts an upstream id: lowercase letters, digits
@@ -291,7 +322,7 @@ func validateUpstreamPriceSyncUpstreams(value string) error {
 			return common.NewMessage("Each upstream needs a name of up to 64 characters without leading or trailing spaces")
 		}
 		if !ValidUpstreamPriceSyncBaseURL(upstream.BaseURL) {
-			return common.NewMessage("The address of upstream {{name}} must be an http or https address without a trailing slash", params)
+			return common.NewMessage("The address of upstream {{name}} must be an https address without a trailing slash", params)
 		}
 		if addresses[upstream.BaseURL] {
 			return common.NewMessage("Upstream {{name}} has the address of another upstream", params)

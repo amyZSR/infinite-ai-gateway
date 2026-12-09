@@ -104,7 +104,10 @@ func TestUpdateOptionValidatesUpstreamPriceSyncSettings(t *testing.T) {
 		{"upstream interval not a whole number", operation_setting.UpstreamPriceSyncUpstreamSecondsOptionKey, "90.5", "The upstream read interval must be a whole number from 60 to 86400 seconds"},
 		{"full check every week", operation_setting.UpstreamPriceSyncFullSecondsOptionKey, "604800", ""},
 		{"drop share above 1", operation_setting.UpstreamPriceSyncMaxDropRatioOptionKey, "1.5", "The share must be from 0 to 1"},
-		{"upstream with a trailing slash", upstreamsKey, `[{"id":"main","name":"Main","base_url":"https://upstream.example/","enabled":true}]`, "The address of upstream Main must be an http or https address without a trailing slash"},
+		{"upstream with a trailing slash", upstreamsKey, `[{"id":"main","name":"Main","base_url":"https://upstream.example/","enabled":true}]`, "The address of upstream Main must be an https address without a trailing slash"},
+		{"upstream over plain http", upstreamsKey, `[{"id":"main","name":"Main","base_url":"http://upstream.example","enabled":true}]`, "The address of upstream Main must be an https address without a trailing slash"},
+		{"upstream over plain http at a public address", upstreamsKey, `[{"id":"main","name":"Main","base_url":"http://203.0.113.9:3000","enabled":true}]`, "The address of upstream Main must be an https address without a trailing slash"},
+		{"upstream over plain http inside the server", upstreamsKey, `[{"id":"a","name":"A","base_url":"http://upstream:3000"},{"id":"b","name":"B","base_url":"http://10.0.0.8:3000"}]`, ""},
 		{"upstream id with capitals", upstreamsKey, `[{"id":"Main","name":"Main","base_url":"https://upstream.example","enabled":true}]`, "Each upstream needs its own ID of lowercase letters, digits and dashes"},
 		{"two upstreams at one address", upstreamsKey, `[{"id":"a","name":"A","base_url":"https://upstream.example"},{"id":"b","name":"B","base_url":"https://upstream.example"}]`, "Upstream B has the address of another upstream"},
 		{"group prefix with a comma", upstreamsKey, `[{"id":"main","name":"Main","base_url":"https://upstream.example","group_prefix":"a,b"}]`, "The group prefix of upstream Main must be up to 32 characters without spaces at either end or commas"},
@@ -231,6 +234,8 @@ func readPriceSyncCredentialsFile(t *testing.T, dir string) service.PriceSyncCre
 
 // Credentials reach the service only through the file: the console sends them
 // in and gets back their last characters, and the audit names what changed.
+// An upstream's token is bound to the address saved for it, and the file
+// lives in a directory of its own.
 func TestUpstreamPriceSyncCredentialsStayInTheFile(t *testing.T) {
 	user, _ := setupAccessTokenAudit(t)
 	require.NoError(t, model.DB.Model(user).Update("role", common.RoleRootUser).Error)
@@ -238,6 +243,17 @@ func TestUpstreamPriceSyncCredentialsStayInTheFile(t *testing.T) {
 	_, browser := createAccessTokenTestSession(t, user.Id, "price-sync-credentials")
 	const upstreamToken = "nap_upstreamSecretValue0123456789"
 	const resendKey = "re_sendingKeyValue_abcdef4321"
+	common.OptionMapRWMutex.Lock()
+	if common.OptionMap == nil {
+		common.OptionMap = map[string]string{}
+	}
+	common.OptionMap[operation_setting.UpstreamPriceSyncUpstreamsOptionKey] = `[{"id":"main","name":"Main","base_url":"https://upstream.example","enabled":true}]`
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		delete(common.OptionMap, operation_setting.UpstreamPriceSyncUpstreamsOptionKey)
+		common.OptionMapRWMutex.Unlock()
+	})
 
 	t.Setenv("PRICE_SYNC_CREDENTIALS_DIR", "")
 	response := accessTokenRequest(router, "GET", "/api/option/price_sync/credentials", browser, "", "")
@@ -248,6 +264,8 @@ func TestUpstreamPriceSyncCredentialsStayInTheFile(t *testing.T) {
 
 	dir := filepath.Join(t.TempDir(), "price-sync")
 	t.Setenv("PRICE_SYNC_CREDENTIALS_DIR", dir)
+	response = accessTokenRequest(router, "PUT", "/api/option/price_sync/credentials", browser, "", `{"upstream_tokens":{"other":"`+upstreamToken+`"}}`)
+	assert.Contains(t, response.Body.String(), "Save the upstream before entering its token")
 	body := `{"upstream_tokens":{"main":"` + upstreamToken + `"},"resend_key":"` + resendKey + `","recipients":["ops@example.com","owner@example.com","ops@example.com"]}`
 	response = accessTokenRequest(router, "PUT", "/api/option/price_sync/credentials", browser, "", body)
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
@@ -257,14 +275,14 @@ func TestUpstreamPriceSyncCredentialsStayInTheFile(t *testing.T) {
 	}
 	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &saved))
 	require.True(t, saved.Success)
-	assert.Equal(t, map[string]string{"main": "…6789"}, saved.Data.UpstreamTokens)
+	assert.Equal(t, map[string]service.PriceSyncUpstreamTokenState{"main": {Hint: "…6789", BaseURL: "https://upstream.example"}}, saved.Data.UpstreamTokens)
 	assert.Equal(t, "…4321", saved.Data.ResendKey)
 	assert.Equal(t, []string{"o***@example.com", "o***@example.com"}, saved.Data.Recipients)
 	for _, secret := range []string{upstreamToken, resendKey, "ops@example.com", "owner@example.com"} {
 		assert.NotContains(t, response.Body.String(), secret)
 	}
 	stored := readPriceSyncCredentialsFile(t, dir)
-	assert.Equal(t, map[string]string{"main": upstreamToken}, stored.UpstreamTokens)
+	assert.Equal(t, map[string]service.PriceSyncUpstreamCredential{"main": {Token: upstreamToken, BaseURL: "https://upstream.example"}}, stored.UpstreamTokens)
 	assert.Equal(t, resendKey, stored.ResendKey)
 	assert.Equal(t, []string{"ops@example.com", "owner@example.com"}, stored.Recipients)
 	info, err := os.Stat(filepath.Join(dir, "credentials.json"))
@@ -282,11 +300,23 @@ func TestUpstreamPriceSyncCredentialsStayInTheFile(t *testing.T) {
 		response = accessTokenRequest(router, "PUT", "/api/option/price_sync/credentials", browser, "", invalid)
 		assert.Contains(t, response.Body.String(), "Tokens and keys must be 8 to 512 characters without spaces", invalid)
 	}
+	// A write that stopped halfway leaves a temporary file; the next write
+	// removes it. Anything else in the directory stops the writes: the
+	// service gets the whole directory.
+	leftover := filepath.Join(dir, ".credentials-123.tmp")
+	require.NoError(t, os.WriteFile(leftover, []byte(upstreamToken), 0o600))
 	response = accessTokenRequest(router, "PUT", "/api/option/price_sync/credentials", browser, "", `{"upstream_tokens":{"main":""}}`)
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	stored = readPriceSyncCredentialsFile(t, dir)
 	assert.Empty(t, stored.UpstreamTokens)
 	assert.Equal(t, resendKey, stored.ResendKey, "a key left out stays")
+	assert.NoFileExists(t, leftover)
+	foreign := filepath.Join(dir, "one-api.db")
+	require.NoError(t, os.WriteFile(foreign, []byte("data"), 0o600))
+	response = accessTokenRequest(router, "PUT", "/api/option/price_sync/credentials", browser, "", `{"resend_key":""}`)
+	assert.Contains(t, response.Body.String(), "The price sync credentials cannot be saved on the server")
+	assert.Equal(t, resendKey, readPriceSyncCredentialsFile(t, dir).ResendKey)
+	require.NoError(t, os.Remove(foreign))
 
 	scoped, _ := createScopedAccessToken(t, user.Id, 0, "option:read", "option:write")
 	for _, method := range []string{"GET", "PUT"} {
@@ -301,14 +331,21 @@ func TestUpstreamPriceSyncCredentialsStayInTheFile(t *testing.T) {
 	encoded, err := common.Marshal(audits)
 	require.NoError(t, err)
 	assert.Contains(t, string(encoded), `"upstream_tokens_set":["main"]`)
+	assert.Contains(t, string(encoded), `"upstream_token_addresses":{"main":"https://upstream.example"}`)
 	for _, secret := range []string{upstreamToken, resendKey, "ops@example.com"} {
 		assert.NotContains(t, string(encoded), secret)
 	}
 }
 
-// The service's token is minted only from a browser session with a proof for
-// its grant, handed over in the file, never shown, and replaced before it
-// expires; a token an administrator deleted stays deleted.
+func issuePriceSyncTokenProof(t *testing.T, identity service.AuthIdentity) string {
+	t.Helper()
+	return issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopePriceSyncTokenGenerate}, "password")
+}
+
+// The service's token is minted only from a browser session with a proof of
+// its own scope, handed over in the file, never shown, and replaced before it
+// expires, also when its owner has as many tokens as allowed; a token an
+// administrator deleted stays deleted.
 func TestPriceSyncTokenIsHandedOverAndReplaced(t *testing.T) {
 	user, _ := setupAccessTokenAudit(t)
 	require.NoError(t, model.DB.Model(user).Update("role", common.RoleRootUser).Error)
@@ -321,14 +358,14 @@ func TestPriceSyncTokenIsHandedOverAndReplaced(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, response.Code)
 	assert.Contains(t, response.Body.String(), `"code":"SECURITY_PROOF_REQUIRED"`)
 	scoped, _ := createScopedAccessToken(t, user.Id, 0, "option:write")
-	response = accessTokenRequest(router, "POST", "/api/option/price_sync/token", scoped, issueAccessTokenGenerateProof(t, identity, 0, service.PriceSyncTokenScopes...), "")
+	response = accessTokenRequest(router, "POST", "/api/option/price_sync/token", scoped, issuePriceSyncTokenProof(t, identity), "")
 	assert.Contains(t, response.Body.String(), `"code":"AUTH_SESSION_REQUIRED"`, "an access token cannot mint another")
-	response = accessTokenRequest(router, "POST", "/api/option/price_sync/token", browser, issueAccessTokenGenerateProof(t, identity, 0, "option:read"), "")
-	assert.Contains(t, response.Body.String(), `"code":"SECURITY_PROOF_CONTEXT_MISMATCH"`)
+	response = accessTokenRequest(router, "POST", "/api/option/price_sync/token", browser, issueAccessTokenGenerateProof(t, identity, 0, service.PriceSyncTokenScopes...), "")
+	assert.Contains(t, response.Body.String(), `"code":"SECURITY_PROOF_SCOPE_MISMATCH"`, "the proof for an ordinary token with this grant does not serve")
 	_, err := os.Stat(filepath.Join(dir, "credentials.json"))
 	assert.True(t, os.IsNotExist(err), "nothing is handed over without a valid proof")
 
-	proof := issueAccessTokenGenerateProof(t, identity, 0, service.PriceSyncTokenScopes...)
+	proof := issuePriceSyncTokenProof(t, identity)
 	response = accessTokenRequest(router, "POST", "/api/option/price_sync/token", browser, proof, "")
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	first := readPriceSyncCredentialsFile(t, dir)
@@ -345,12 +382,21 @@ func TestPriceSyncTokenIsHandedOverAndReplaced(t *testing.T) {
 	response = accessTokenRequest(router, "POST", "/api/option/price_sync/token", browser, proof, "")
 	assert.Contains(t, response.Body.String(), `"code":"SECURITY_PROOF_CONSUMED"`)
 
-	response = accessTokenRequest(router, "POST", "/api/option/price_sync/token", browser, issueAccessTokenGenerateProof(t, identity, 0, service.PriceSyncTokenScopes...), "")
+	// The owner now has as many tokens as allowed; the token replaced does not
+	// count.
+	var count int64
+	require.NoError(t, model.DB.Model(&model.UserAccessToken{}).Where("user_id = ?", user.Id).Count(&count).Error)
+	for range service.AccessTokenMaxPerUser - int(count) {
+		createScopedAccessToken(t, user.Id, 0, "option:read")
+	}
+	response = accessTokenRequest(router, "POST", "/api/option/price_sync/token", browser, issuePriceSyncTokenProof(t, identity), "")
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	second := readPriceSyncCredentialsFile(t, dir)
 	assert.NotEqual(t, first.Token, second.Token)
 	_, err = model.GetUserAccessToken(user.Id, first.TokenID)
 	assert.ErrorIs(t, err, model.ErrAccessTokenNotFound, "the replaced token is deleted once the new one is handed over")
+	require.NoError(t, model.DB.Model(&model.UserAccessToken{}).Where("user_id = ?", user.Id).Count(&count).Error)
+	assert.EqualValues(t, service.AccessTokenMaxPerUser, count)
 
 	change, err := service.RotatePriceSyncTokenIfDue(time.Now())
 	require.NoError(t, err)

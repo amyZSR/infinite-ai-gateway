@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQueryClient } from '@tanstack/react-query'
 import { LockKeyhole } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -34,6 +34,7 @@ import {
 } from '@/components/ui/form'
 import { Switch } from '@/components/ui/switch'
 import { handleServerError } from '@/lib/handle-server-error'
+import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { getSystemOptions } from '../api'
 import {
@@ -44,7 +45,6 @@ import {
 } from '../components/settings-form-layout'
 import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
-import { useResetForm } from '../hooks/use-reset-form'
 import { useUpdateOption } from '../hooks/use-update-option'
 import {
   PRICE_SYNC_KEYS,
@@ -76,45 +76,72 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
     resolver: zodResolver(priceSyncSettingsSchema),
     defaultValues: props.defaultValues,
   })
-  useResetForm(form, props.defaultValues)
+  // The stored settings the form was filled with. Stored settings that change
+  // while the form holds edits not saved yet (a save that stopped halfway,
+  // the service adding the channels it creates) do not replace those edits.
+  const loaded = useRef(props.defaultValues)
+  useEffect(() => {
+    if (saving) return
+    const edited =
+      JSON.stringify(form.getValues()) !== JSON.stringify(loaded.current)
+    if (
+      edited ||
+      JSON.stringify(props.defaultValues) === JSON.stringify(loaded.current)
+    ) {
+      return
+    }
+    loaded.current = props.defaultValues
+    form.reset(props.defaultValues)
+  }, [form, props.defaultValues, saving])
 
   const onSubmit = async (values: PriceSyncSettings) => {
-    const updates = priceSyncUpdates(values, props.defaultValues)
+    // Only what was edited here: settings stored meanwhile stay as stored.
+    const updates = priceSyncUpdates(values, loaded.current)
     if (updates.length === 0) {
       toast.info(t('No changes to save'))
       return
     }
     setSaving(true)
+    let saved = false
     try {
-      // The service adds the channels it creates to the list: a page opened
-      // before it did would drop them.
-      if (updates.some((update) => update.key === PRICE_SYNC_KEYS.channels)) {
-        const options = await getSystemOptions()
-        const stored = options.data?.find(
-          (option) => option.key === PRICE_SYNC_KEYS.channels
-        )?.value
-        const current = priceSyncSettingsFromOptions({
-          [PRICE_SYNC_KEYS.channels]: stored ?? '[]',
-        }).channels
-        if (
-          JSON.stringify(current) !==
-          JSON.stringify(props.defaultValues.channels)
-        ) {
-          toast.error(
-            t(
-              'The service changed the synced channels while this page was open. The page now shows them; make your change again.'
-            )
-          )
-          await queryClient.invalidateQueries({ queryKey: ['system-options'] })
-          return
-        }
-      }
       for (const update of updates) {
+        // The service adds the channels it creates to the list: an edit made
+        // on the list as it was before would drop them. Checked right before
+        // the list is written.
+        if (update.key === PRICE_SYNC_KEYS.channels) {
+          const options = requireServerSuccess(
+            await getSystemOptions({ disableDuplicate: true })
+          )
+          const stored = options.data?.find(
+            (option) => option.key === PRICE_SYNC_KEYS.channels
+          )?.value
+          const current = priceSyncSettingsFromOptions({
+            [PRICE_SYNC_KEYS.channels]: stored ?? '[]',
+          }).channels
+          if (
+            JSON.stringify(current) !== JSON.stringify(loaded.current.channels)
+          ) {
+            loaded.current = { ...loaded.current, channels: current }
+            form.setValue('channels', current)
+            toast.error(
+              t(
+                'The synced channels changed while this page was open: the service adds the channels it creates, or someone else saved them. The list now shows them as stored; make your change to it again.'
+              )
+            )
+            return
+          }
+        }
         await updateOption.mutateAsync(update)
       }
+      saved = true
     } catch (error) {
       handleServerError(error, t('Failed to update setting'))
     } finally {
+      if (saved) {
+        loaded.current = values
+        form.reset(values)
+        await queryClient.invalidateQueries({ queryKey: ['system-options'] })
+      }
       setSaving(false)
     }
   }

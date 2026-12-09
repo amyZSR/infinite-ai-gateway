@@ -1,3 +1,4 @@
+import type { TFunction } from 'i18next'
 /*
 Copyright (C) 2023-2026 QuantumNous
 
@@ -33,6 +34,7 @@ import {
   priceSyncAdmissionText,
   type PriceSyncAdmission,
   type PriceSyncReport,
+  type PriceSyncUpstreamState,
 } from './lib/upstream-price-sync'
 
 const STATE_VARIANT: Record<
@@ -42,10 +44,43 @@ const STATE_VARIANT: Record<
   synced: 'success',
   locked: 'neutral',
   candidate: 'info',
+  blocked: 'danger',
   adopt: 'info',
   excluded: 'neutral',
   unmapped: 'neutral',
   not_admitted: 'warning',
+}
+
+// upstreamStateText says how the last read of an upstream went.
+function upstreamStateText(t: TFunction, upstream: PriceSyncUpstreamState) {
+  if (upstream.ok) {
+    return t('{{groups}} groups, {{models}} models', {
+      groups: upstream.groups ?? '-',
+      models: upstream.models ?? '-',
+    })
+  }
+  switch (upstream.code) {
+    case 'upstream_dropped':
+      return t('Paused: far fewer groups or models')
+    case 'upstream_token_refused':
+      return t('Paused: token refused')
+    case 'upstream_token_unbound':
+      return t('Paused: token entered for another address')
+    default:
+      return t('Unreachable')
+  }
+}
+
+// tokenText says how the upstream is read: as the account, or as a visitor.
+function tokenText(t: TFunction, upstream: PriceSyncUpstreamState) {
+  if (!upstream.has_token) return t('Read as public data')
+  if (
+    upstream.code === 'upstream_token_refused' ||
+    upstream.code === 'upstream_token_unbound'
+  ) {
+    return t('Token not used')
+  }
+  return t('Read with your account')
 }
 
 type UpstreamPriceSyncAdmissionProps = {
@@ -70,40 +105,23 @@ export function UpstreamPriceSyncAdmission(
         const keys = props.report.relay_keys.filter(
           (key) => key.url === upstream.url
         )
-        const tokenOk = upstream.has_token && !upstream.token_error
-        let tokenLabel = t('Read as public data')
-        if (tokenOk) tokenLabel = t('Read with your account')
-        else if (upstream.has_token) tokenLabel = t('Token refused')
+        const accountRead = upstream.has_token && upstream.ok
         return (
           <div key={upstream.url} className='flex flex-col gap-2'>
             <div className='flex flex-wrap items-center gap-2 text-sm'>
               <span className='font-medium'>
                 {upstream.name ?? upstream.url}
               </span>
-              {upstream.ok ? (
-                <StatusBadge
-                  variant='success'
-                  label={t('{{groups}} groups, {{models}} models', {
-                    groups: upstream.groups ?? 0,
-                    models: upstream.models ?? 0,
-                  })}
-                />
-              ) : (
-                <StatusBadge
-                  variant='danger'
-                  label={
-                    upstream.code === 'upstream_dropped'
-                      ? t('Paused: far fewer groups or models')
-                      : t('Unreachable')
-                  }
-                />
-              )}
               <StatusBadge
-                variant={tokenOk ? 'info' : 'neutral'}
-                label={tokenLabel}
+                variant={upstream.ok ? 'success' : 'danger'}
+                label={upstreamStateText(t, upstream)}
+              />
+              <StatusBadge
+                variant={accountRead ? 'info' : 'neutral'}
+                label={tokenText(t, upstream)}
               />
             </div>
-            {upstream.drop && upstream.id && (
+            {upstream.drop && (
               <div className='flex flex-wrap items-center gap-2 text-sm'>
                 <span>
                   {t(
@@ -111,15 +129,23 @@ export function UpstreamPriceSyncAdmission(
                     upstream.drop
                   )}
                 </span>
-                <Button
-                  type='button'
-                  variant='outline'
-                  size='sm'
-                  disabled={props.busy}
-                  onClick={() => props.onAcceptDrop(upstream.id ?? '')}
-                >
-                  {t('Accept the change')}
-                </Button>
+                {upstream.id ? (
+                  <Button
+                    type='button'
+                    variant='outline'
+                    size='sm'
+                    disabled={props.busy}
+                    onClick={() => props.onAcceptDrop(upstream.id ?? '')}
+                  >
+                    {t('Accept the change')}
+                  </Button>
+                ) : (
+                  <span className='text-muted-foreground'>
+                    {t(
+                      'To accept the change, add this address to the upstreams first.'
+                    )}
+                  </span>
+                )}
               </div>
             )}
             {groups.length > 0 && (
