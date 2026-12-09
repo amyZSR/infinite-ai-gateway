@@ -271,6 +271,19 @@ describe('access tokens card', () => {
     expect(await screen.findByText('No access tokens')).toBeVisible()
   })
 
+  it('marks a token that works only from inside the server', async () => {
+    list = {
+      items: [
+        tokenItem({ id: 1, name: 'price-sync', internal_only: true }),
+        tokenItem({ id: 2, name: 'deploy script' }),
+      ],
+      legacy: null,
+    }
+    renderCard()
+    expect(await screen.findByText('price-sync')).toBeVisible()
+    expect(screen.getAllByText('Server only')).toHaveLength(1)
+  })
+
   it('shows the legacy stop date and offers revocation and records for it', async () => {
     list = {
       items: [],

@@ -24,8 +24,8 @@ import { GeminiSettingsCard } from './gemini-settings-card'
 import { GlobalSettingsCard } from './global-settings-card'
 import { GrokSettingsCard } from './grok-settings-card'
 import {
-  parsePriceSyncChannels,
   parsePriceSyncReport,
+  priceSyncSettingsFromOptions,
 } from './lib/upstream-price-sync'
 import { ModelListSettingsCard } from './model-list-settings-card'
 import { UpstreamPriceSyncCard } from './upstream-price-sync-card'
@@ -151,12 +151,7 @@ const MODELS_SECTIONS = [
     titleKey: 'Upstream Price Sync',
     build: (settings: ModelSettings) => (
       <UpstreamPriceSyncCard
-        defaultValues={{
-          enabled: settings['upstream_price_sync.enabled'],
-          channels: parsePriceSyncChannels(
-            settings['upstream_price_sync.channels']
-          ),
-        }}
+        defaultValues={priceSyncSettingsFromOptions(settings)}
         report={parsePriceSyncReport(settings['upstream_price_sync.report'])}
       />
     ),

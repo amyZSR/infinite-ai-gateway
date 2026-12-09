@@ -37,8 +37,10 @@ import {
   priceSyncHistoryText,
   priceSyncReasonText,
   type PriceSyncAction,
+  type PriceSyncRemoval,
   type PriceSyncReport,
 } from './lib/upstream-price-sync'
+import { UpstreamPriceSyncAdmission } from './upstream-price-sync-admission'
 import { UpstreamPriceSyncChannels } from './upstream-price-sync-channels'
 
 // While the service works on a request, the page reloads the report this
@@ -46,6 +48,12 @@ import { UpstreamPriceSyncChannels } from './upstream-price-sync-channels'
 const POLL_MS = 5000
 const WAIT_LIMIT_MS = 2 * 60 * 1000
 const HISTORY_SHOWN = 10
+
+type CommandRequest = {
+  action: PriceSyncAction
+  removal_id?: string
+  upstream_id?: string
+}
 
 type UpstreamPriceSyncReportProps = {
   report: PriceSyncReport | null
@@ -57,7 +65,7 @@ export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
   const queryClient = useQueryClient()
   const [sent, setSent] = useState<{ id: string; at: number } | null>(null)
   const [timedOut, setTimedOut] = useState(false)
-  const [confirming, setConfirming] = useState(false)
+  const [confirming, setConfirming] = useState<PriceSyncRemoval | null>(null)
   const report = props.report
   const lastCommand = report?.last_command ?? null
   const waiting = sent !== null && lastCommand?.id !== sent.id && !timedOut
@@ -75,10 +83,7 @@ export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
   }, [waiting, sent, queryClient])
 
   const send = useMutation({
-    mutationFn: async (request: {
-      action: PriceSyncAction
-      removal_id?: string
-    }) => {
+    mutationFn: async (request: CommandRequest) => {
       const command = {
         ...request,
         id: crypto.randomUUID(),
@@ -95,7 +100,7 @@ export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
     onSuccess: (command) => {
       setSent({ id: command.id, at: Date.now() })
       setTimedOut(false)
-      setConfirming(false)
+      setConfirming(null)
       toast.success(t('Sent to the price sync service'))
     },
     onError: (error) => {
@@ -105,6 +110,9 @@ export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
 
   const openAlerts = report?.alerts.filter((alert) => !alert.acknowledged) ?? []
   const busy = waiting || send.isPending
+  let mode = t('Report only')
+  if (report?.enabled)
+    mode = report.locked ? t('Locked') : t('Applying changes')
 
   return (
     <div className='flex flex-col gap-4 border-t pt-4'>
@@ -112,8 +120,8 @@ export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
         <div className='text-sm font-medium'>{t('Sync report')}</div>
         {report && (
           <StatusBadge
-            variant={report.enabled ? 'success' : 'neutral'}
-            label={report.enabled ? t('Applying changes') : t('Report only')}
+            variant={report.enabled && !report.locked ? 'success' : 'neutral'}
+            label={mode}
           />
         )}
       </div>
@@ -130,8 +138,19 @@ export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
       ) : (
         <p className='text-muted-foreground text-sm'>
           {t(
-            'No report yet. Once the price sync service of the deploy kit runs, it reports here within a minute.'
+            'No report yet. Once the price sync service of the deploy kit runs with its token, it reports here within a minute.'
           )}
+        </p>
+      )}
+      {report?.notify && (
+        <p className='text-muted-foreground text-sm'>
+          {report.notify.ready
+            ? t('Email notices: on, {{queued}} waiting', {
+                queued: report.notify.queued,
+              })
+            : t('Email notices: off or not set up')}
+          {report.notify.last_error &&
+            ` · ${t('Last email failed: {{message}}', { message: report.notify.last_error })}`}
         </p>
       )}
 
@@ -165,6 +184,15 @@ export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
             {t('Acknowledge alerts')}
           </Button>
         )}
+        <Button
+          type='button'
+          variant='outline'
+          size='sm'
+          disabled={busy}
+          onClick={() => send.mutate({ action: 'test_notify' })}
+        >
+          {t('Send a test email')}
+        </Button>
       </div>
       {!props.enabled && (
         <p className='text-muted-foreground text-sm'>
@@ -215,18 +243,21 @@ export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
         </ul>
       )}
 
-      {report?.removal && (
-        <div className='flex flex-col gap-2 rounded-md border p-3'>
+      {report?.removals.map((removal) => (
+        <div
+          key={`${removal.channel_id}-${removal.id}`}
+          className='flex flex-col gap-2 rounded-md border p-3'
+        >
           <p className='text-sm'>
             {t(
-              'These models would leave synced channels at once. So many removals in one go can mean the upstream is having trouble, so they wait for you:'
+              'Channel {{channel}} would lose these models at once. So many removals in one go can mean the upstream is having trouble, so they wait for you:',
+              { channel: removal.channel_id }
             )}
           </p>
           <ul className='text-muted-foreground text-sm'>
-            {report.removal.items.map((item) => (
-              <li key={`${item.channel_id}|${item.model}`}>
-                {t('Channel {{channel}}: {{model}} ({{reason}})', {
-                  channel: item.channel_id,
+            {removal.items.map((item) => (
+              <li key={item.model}>
+                {t('{{model}} ({{reason}})', {
                   model: item.model,
                   reason: priceSyncReasonText(t, item.reason),
                 })}
@@ -239,31 +270,40 @@ export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
               variant='destructive'
               size='sm'
               disabled={busy || !props.enabled}
-              onClick={() => setConfirming(true)}
+              onClick={() => setConfirming(removal)}
             >
               {t('Confirm removals')}
             </Button>
           </div>
-          <ConfirmDialog
-            open={confirming}
-            onOpenChange={setConfirming}
-            title={t('Remove these models from synced channels?')}
-            desc={t(
-              'The service removes exactly the models listed. If the list has changed by then, it removes nothing and asks again.'
-            )}
-            destructive
-            confirmText={t('Confirm removals')}
-            isLoading={send.isPending}
-            handleConfirm={() =>
-              send.mutate({
-                action: 'confirm_removals',
-                removal_id: report.removal?.id,
-              })
-            }
-          />
         </div>
-      )}
+      ))}
+      <ConfirmDialog
+        open={confirming !== null}
+        onOpenChange={(open) => {
+          if (!open) setConfirming(null)
+        }}
+        title={t('Remove these models from synced channels?')}
+        desc={t(
+          'The service removes exactly the models listed. If the list has changed by then, it removes nothing and asks again.'
+        )}
+        destructive
+        confirmText={t('Confirm removals')}
+        isLoading={send.isPending}
+        handleConfirm={() =>
+          confirming &&
+          send.mutate({ action: 'confirm_removals', removal_id: confirming.id })
+        }
+      />
 
+      {report && (
+        <UpstreamPriceSyncAdmission
+          report={report}
+          busy={busy}
+          onAcceptDrop={(upstreamId) =>
+            send.mutate({ action: 'accept_drop', upstream_id: upstreamId })
+          }
+        />
+      )}
       {report && <UpstreamPriceSyncChannels report={report} />}
 
       {report && report.history.length > 0 && (

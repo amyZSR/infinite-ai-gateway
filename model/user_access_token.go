@@ -49,6 +49,9 @@ type UserAccessToken struct {
 	LastUsedAt int64  `json:"last_used_at" gorm:"type:bigint"`
 	LastUsedIp string `json:"last_used_ip" gorm:"type:varchar(64)"`
 	CreatedAt  int64  `json:"created_at" gorm:"type:bigint"`
+	// InternalOnly refuses the token unless the client address is a loopback
+	// or private one. Only the price sync service's token sets it (brand).
+	InternalOnly bool `json:"internal_only"`
 }
 
 func (UserAccessToken) TableName() string {

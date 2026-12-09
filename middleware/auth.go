@@ -291,7 +291,12 @@ func enforceAccessTokenRoute(c *gin.Context, lookup *accessTokenLookup, abort bo
 	rule, declared := AccessTokenRouteRule(key)
 	code, reason := "", ""
 	var message *common.Message
+	// An internal-only token is refused unless the client address, as resolved
+	// through the trusted proxies, is a loopback or private one.
+	clientIP := net.ParseIP(c.ClientIP())
 	switch {
+	case lookup.token != nil && lookup.token.InternalOnly && (clientIP == nil || !(clientIP.IsLoopback() || clientIP.IsPrivate())):
+		code, reason, message = "ACCESS_TOKEN_INTERNAL_ONLY", "internal_only", common.NewMessage("This access token can only be used from inside the server")
 	case declared && rule.kind == accessTokenRuleSession:
 		code, reason, message = "AUTH_SESSION_REQUIRED", "session_required", common.NewMessage(accessTokenSessionRequiredMsg)
 	case lookup.legacy:

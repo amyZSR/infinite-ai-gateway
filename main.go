@@ -150,6 +150,12 @@ func main() {
 	// 数据看板
 	go model.UpdateQuotaData()
 
+	// The deploy kit's price sync service gets a new access token before its
+	// current one expires (brand).
+	if common.IsMasterNode {
+		go service.RunPriceSyncTokenRotation()
+	}
+
 	// CHANNEL_UPDATE_FREQUENCY schedules the update of all balances, a system
 	// task registered below.
 	if os.Getenv("CHANNEL_UPDATE_FREQUENCY") != "" {

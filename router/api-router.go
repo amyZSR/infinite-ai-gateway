@@ -230,6 +230,10 @@ func SetApiRouter(router *gin.Engine) {
 			optionRoute.DELETE("/channel_affinity_cache", controller.ClearChannelAffinityCache)
 			optionRoute.POST("/rest_model_ratio", controller.ResetModelRatio)
 			optionRoute.GET("/waffo-pancake/catalog", controller.ListWaffoPancakeCatalog)
+			// Credentials of the deploy kit's price sync service (brand).
+			optionRoute.GET("/price_sync/credentials", controller.GetUpstreamPriceSyncCredentials)
+			optionRoute.PUT("/price_sync/credentials", middleware.CriticalRateLimit(), controller.UpdateUpstreamPriceSyncCredentials)
+			optionRoute.POST("/price_sync/token", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("access-token"), controller.GenerateUpstreamPriceSyncToken)
 			optionRoute.POST("/waffo-pancake/pair", controller.CreateWaffoPancakePair)
 			optionRoute.POST("/waffo-pancake/save", controller.SaveWaffoPancake)
 			optionRoute.POST("/waffo-pancake/subscription-product", controller.CreateWaffoPancakeSubscriptionProduct)

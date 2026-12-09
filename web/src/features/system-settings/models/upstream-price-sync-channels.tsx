@@ -38,12 +38,37 @@ import {
 
 function RowStatus(props: { row: PriceSyncChannelRow }) {
   const { t } = useTranslation()
+  return (
+    <div className='flex flex-col items-start gap-1'>
+      <RowState row={props.row} />
+      {props.row.locked && (
+        <StatusBadge variant='neutral' label={t('Locked')} />
+      )}
+      {props.row.auto_created && (
+        <StatusBadge variant='info' label={t('Created by the service')} />
+      )}
+    </div>
+  )
+}
+
+function RowState(props: { row: PriceSyncChannelRow }) {
+  const { t } = useTranslation()
   if (props.row.state === 'skipped') {
     return (
       <StatusBadge
         variant='danger'
         label={t('Skipped: {{reason}}', {
           reason: priceSyncIssueText(t, props.row.issue ?? ''),
+        })}
+      />
+    )
+  }
+  if (props.row.status === 2 && props.row.disabled_reason) {
+    return (
+      <StatusBadge
+        variant='warning'
+        label={t('Disabled by the service: {{reason}}', {
+          reason: priceSyncReasonText(t, props.row.disabled_reason),
         })}
       />
     )
@@ -130,7 +155,6 @@ function ratioText(row: PriceSyncChannelRow) {
 export function UpstreamPriceSyncChannels(props: { report: PriceSyncReport }) {
   const { t } = useTranslation()
   const rows = props.report.channels
-  const unmapped = props.report.unmapped_groups
   return (
     <div className='flex flex-col gap-2'>
       {rows.length > 0 && (
@@ -174,21 +198,6 @@ export function UpstreamPriceSyncChannels(props: { report: PriceSyncReport }) {
             ))}
           </TableBody>
         </Table>
-      )}
-      {unmapped.length > 0 && (
-        <p className='text-muted-foreground text-sm'>
-          {t('Upstream groups that no channel resells: {{groups}}', {
-            groups: unmapped
-              .map((group) =>
-                t('{{group}} (ratio {{ratio}}, {{models}} models)', {
-                  group: group.group,
-                  ratio: group.ratio,
-                  models: group.models,
-                })
-              )
-              .join(', '),
-          })}
-        </p>
       )}
     </div>
   )

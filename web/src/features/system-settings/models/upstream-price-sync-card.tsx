@@ -17,44 +17,28 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useQuery } from '@tanstack/react-query'
-import { Plus, Trash2 } from 'lucide-react'
-import { useFieldArray, useForm } from 'react-hook-form'
+import { useQueryClient } from '@tanstack/react-query'
+import { LockKeyhole } from 'lucide-react'
+import { useState } from 'react'
+import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
-import { Button } from '@/components/ui/button'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import {
   Form,
   FormControl,
   FormDescription,
   FormField,
-  FormItem,
   FormLabel,
-  FormMessage,
 } from '@/components/ui/form'
-import { Input } from '@/components/ui/input'
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table'
-import { getChannels } from '@/features/channels/api'
+import { handleServerError } from '@/lib/handle-server-error'
 
+import { getSystemOptions } from '../api'
 import {
   SettingsForm,
+  SettingsFormGrid,
   SettingsSwitchContent,
   SettingsSwitchItem,
 } from '../components/settings-form-layout'
@@ -62,26 +46,21 @@ import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useResetForm } from '../hooks/use-reset-form'
 import { useUpdateOption } from '../hooks/use-update-option'
-import { DraftNumberInput } from './draft-number-input'
 import {
   PRICE_SYNC_KEYS,
+  priceSyncSettingsFromOptions,
   priceSyncSettingsSchema,
+  priceSyncUpdates,
   type PriceSyncReport,
   type PriceSyncSettings,
 } from './lib/upstream-price-sync'
+import { UpstreamPriceSyncCredentials } from './upstream-price-sync-credentials'
+import { UpstreamPriceSyncNotify } from './upstream-price-sync-notify'
+import { PriceSyncNumberField } from './upstream-price-sync-number-field'
 import { UpstreamPriceSyncReport } from './upstream-price-sync-report'
-
-// The upstream is another New API instance, which publishes the prices of
-// its groups.
-const NEW_API_CHANNEL_TYPE = 60
-
-const NEW_CHANNEL = {
-  channel_id: 0,
-  upstream_group: '',
-  markup: 1.3,
-  max_ratio: 0,
-  auto_apply: false,
-}
+import { UpstreamPriceSyncSyncedChannels } from './upstream-price-sync-synced-channels'
+import { UpstreamPriceSyncTemplate } from './upstream-price-sync-template'
+import { UpstreamPriceSyncUpstreams } from './upstream-price-sync-upstreams'
 
 type UpstreamPriceSyncCardProps = {
   defaultValues: PriceSyncSettings
@@ -90,53 +69,53 @@ type UpstreamPriceSyncCardProps = {
 
 export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
   const { t } = useTranslation()
+  const queryClient = useQueryClient()
   const updateOption = useUpdateOption()
+  const [saving, setSaving] = useState(false)
   const form = useForm<PriceSyncSettings>({
     resolver: zodResolver(priceSyncSettingsSchema),
     defaultValues: props.defaultValues,
   })
   useResetForm(form, props.defaultValues)
-  const rows = useFieldArray({ control: form.control, name: 'channels' })
-  const channelList = useQuery({
-    queryKey: ['upstream-price-sync', 'channels'],
-    queryFn: async () => {
-      const response = await getChannels({
-        type: NEW_API_CHANNEL_TYPE,
-        page_size: 100,
-        id_sort: true,
-      })
-      return response.data?.items ?? []
-    },
-  })
-  const channels = channelList.data ?? []
 
   const onSubmit = async (values: PriceSyncSettings) => {
-    const updates = []
-    if (values.enabled !== props.defaultValues.enabled) {
-      updates.push({ key: PRICE_SYNC_KEYS.enabled, value: values.enabled })
-    }
-    const saved = JSON.stringify(values.channels)
-    if (saved !== JSON.stringify(props.defaultValues.channels)) {
-      updates.push({ key: PRICE_SYNC_KEYS.channels, value: saved })
-    }
+    const updates = priceSyncUpdates(values, props.defaultValues)
     if (updates.length === 0) {
       toast.info(t('No changes to save'))
       return
     }
-    for (const update of updates) {
-      await updateOption.mutateAsync(update)
-    }
-  }
-
-  // A channel with an empty upstream group starts from its own group: each
-  // group is resold under the same name unless set otherwise.
-  const selectChannel = (index: number, id: number) => {
-    form.setValue(`channels.${index}.channel_id`, id, { shouldDirty: true })
-    const group = channels.find((channel) => channel.id === id)?.group ?? ''
-    if (form.getValues(`channels.${index}.upstream_group`) === '' && group) {
-      form.setValue(`channels.${index}.upstream_group`, group.split(',')[0], {
-        shouldDirty: true,
-      })
+    setSaving(true)
+    try {
+      // The service adds the channels it creates to the list: a page opened
+      // before it did would drop them.
+      if (updates.some((update) => update.key === PRICE_SYNC_KEYS.channels)) {
+        const options = await getSystemOptions()
+        const stored = options.data?.find(
+          (option) => option.key === PRICE_SYNC_KEYS.channels
+        )?.value
+        const current = priceSyncSettingsFromOptions({
+          [PRICE_SYNC_KEYS.channels]: stored ?? '[]',
+        }).channels
+        if (
+          JSON.stringify(current) !==
+          JSON.stringify(props.defaultValues.channels)
+        ) {
+          toast.error(
+            t(
+              'The service changed the synced channels while this page was open. The page now shows them; make your change again.'
+            )
+          )
+          await queryClient.invalidateQueries({ queryKey: ['system-options'] })
+          return
+        }
+      }
+      for (const update of updates) {
+        await updateOption.mutateAsync(update)
+      }
+    } catch (error) {
+      handleServerError(error, t('Failed to update setting'))
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -144,14 +123,25 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
     <SettingsSection title={t('Upstream Price Sync')}>
       <p className='text-muted-foreground text-sm'>
         {t(
-          'The price sync service of the deploy kit keeps the group ratio, the model prices and the model list of each channel below in step with the upstream New API it resells. The group ratio is the upstream ratio times the markup, rounded up at the fourth decimal.'
+          'The price sync service of the deploy kit keeps the group ratio, the model prices and the model list of each synced channel in step with the upstream New API it resells, and creates channels for the upstream groups it can resell. The group ratio is the upstream ratio times the markup, rounded up at the fourth decimal.'
         )}
       </p>
+      {props.defaultValues.locked && (
+        <Alert variant='destructive'>
+          <LockKeyhole aria-hidden='true' />
+          <AlertTitle>{t('The global lock is on')}</AlertTitle>
+          <AlertDescription>
+            {t(
+              'The service still reads the upstreams and lists what it would change, but changes nothing by itself. Apply now still writes.'
+            )}
+          </AlertDescription>
+        </Alert>
+      )}
       <Form {...form}>
         <SettingsForm onSubmit={form.handleSubmit(onSubmit)}>
           <SettingsPageFormActions
             onSave={form.handleSubmit(onSubmit)}
-            isSaving={updateOption.isPending}
+            isSaving={saving}
           />
           <FormField
             control={form.control}
@@ -162,7 +152,51 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
                   <FormLabel>{t('Allow changes')}</FormLabel>
                   <FormDescription>
                     {t(
-                      'Off, the service only checks and reports what it would change. On, it applies the changes of channels set to apply automatically, and of the others when you click Apply now. Models whose upstream price cannot be copied leave synced channels whenever this is on.'
+                      'Off, the service only checks and reports what it would change. On, it applies the changes of channels that are not locked, and of the others when you click Apply now. Models whose upstream price cannot be copied leave synced channels whenever this is on.'
+                    )}
+                  </FormDescription>
+                </SettingsSwitchContent>
+                <FormControl>
+                  <Switch
+                    checked={field.value}
+                    onCheckedChange={field.onChange}
+                  />
+                </FormControl>
+              </SettingsSwitchItem>
+            )}
+          />
+          <FormField
+            control={form.control}
+            name='locked'
+            render={({ field }) => (
+              <SettingsSwitchItem>
+                <SettingsSwitchContent>
+                  <FormLabel>{t('Global lock')}</FormLabel>
+                  <FormDescription>
+                    {t(
+                      'Locks every channel at once: the service keeps reading the upstreams and lists the changes it would make, and makes them once the lock is off. Apply now still writes.'
+                    )}
+                  </FormDescription>
+                </SettingsSwitchContent>
+                <FormControl>
+                  <Switch
+                    checked={field.value}
+                    onCheckedChange={field.onChange}
+                  />
+                </FormControl>
+              </SettingsSwitchItem>
+            )}
+          />
+          <FormField
+            control={form.control}
+            name='sync_metadata'
+            render={({ field }) => (
+              <SettingsSwitchItem>
+                <SettingsSwitchContent>
+                  <FormLabel>{t('Sync model details')}</FormLabel>
+                  <FormDescription>
+                    {t(
+                      'Copies the description, icon, tags and vendor of the models in unlocked synced channels from the upstream to Models. Details the upstream leaves empty stay as they are.'
                     )}
                   </FormDescription>
                 </SettingsSwitchContent>
@@ -176,197 +210,82 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
             )}
           />
 
-          <div className='flex flex-col gap-2'>
-            <div className='text-sm font-medium'>{t('Synced channels')}</div>
-            <p className='text-muted-foreground text-sm'>
-              {t(
-                "Each channel's key is a token of one upstream group, and the channel's own group gets the ratio. A ratio limit only raises an alert: the ratio still follows upstream raises. 0 means no limit."
+          <SettingsFormGrid>
+            <PriceSyncNumberField
+              form={form}
+              name='default_markup'
+              label={t('Default markup')}
+              description={t(
+                'For synced channels that set no markup, including the channels the service creates.'
               )}
-            </p>
-            {rows.fields.length === 0 ? (
-              <p className='text-muted-foreground text-sm'>
-                {t('No channels are synced yet.')}
-              </p>
-            ) : (
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>{t('Channel')}</TableHead>
-                    <TableHead>{t('Upstream group')}</TableHead>
-                    <TableHead>{t('Markup')}</TableHead>
-                    <TableHead>{t('Ratio limit')}</TableHead>
-                    <TableHead>{t('Apply automatically')}</TableHead>
-                    <TableHead>
-                      <span className='sr-only'>{t('Actions')}</span>
-                    </TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {rows.fields.map((row, index) => (
-                    <TableRow key={row.id}>
-                      <TableCell className='min-w-48 align-top'>
-                        <FormField
-                          control={form.control}
-                          name={`channels.${index}.channel_id`}
-                          render={({ field }) => {
-                            const items = channels.map((channel) => ({
-                              value: String(channel.id),
-                              label: `#${channel.id} ${channel.name}`,
-                            }))
-                            if (
-                              field.value > 0 &&
-                              !items.some(
-                                (item) => item.value === String(field.value)
-                              )
-                            ) {
-                              items.push({
-                                value: String(field.value),
-                                label: `#${field.value}`,
-                              })
-                            }
-                            return (
-                              <FormItem>
-                                <Select
-                                  items={items}
-                                  value={
-                                    field.value > 0 ? String(field.value) : ''
-                                  }
-                                  onValueChange={(value) =>
-                                    selectChannel(index, Number(value))
-                                  }
-                                >
-                                  <FormControl>
-                                    <SelectTrigger aria-label={t('Channel')}>
-                                      <SelectValue
-                                        placeholder={t('Select a channel')}
-                                      />
-                                    </SelectTrigger>
-                                  </FormControl>
-                                  <SelectContent alignItemWithTrigger={false}>
-                                    <SelectGroup>
-                                      {items.map((item) => (
-                                        <SelectItem
-                                          key={item.value}
-                                          value={item.value}
-                                        >
-                                          {item.label}
-                                        </SelectItem>
-                                      ))}
-                                    </SelectGroup>
-                                  </SelectContent>
-                                </Select>
-                                <FormMessage />
-                              </FormItem>
-                            )
-                          }}
-                        />
-                      </TableCell>
-                      <TableCell className='min-w-40 align-top'>
-                        <FormField
-                          control={form.control}
-                          name={`channels.${index}.upstream_group`}
-                          render={({ field }) => (
-                            <FormItem>
-                              <FormControl>
-                                <Input
-                                  {...field}
-                                  aria-label={t('Upstream group')}
-                                />
-                              </FormControl>
-                              <FormMessage />
-                            </FormItem>
-                          )}
-                        />
-                      </TableCell>
-                      <TableCell className='w-28 align-top'>
-                        <FormField
-                          control={form.control}
-                          name={`channels.${index}.markup`}
-                          render={({ field }) => (
-                            <FormItem>
-                              <FormControl>
-                                <DraftNumberInput
-                                  aria-label={t('Markup')}
-                                  value={field.value}
-                                  onValueChange={field.onChange}
-                                  onBlur={field.onBlur}
-                                  step='0.01'
-                                  min={1}
-                                />
-                              </FormControl>
-                              <FormMessage />
-                            </FormItem>
-                          )}
-                        />
-                      </TableCell>
-                      <TableCell className='w-28 align-top'>
-                        <FormField
-                          control={form.control}
-                          name={`channels.${index}.max_ratio`}
-                          render={({ field }) => (
-                            <FormItem>
-                              <FormControl>
-                                <DraftNumberInput
-                                  aria-label={t('Ratio limit')}
-                                  value={field.value}
-                                  onValueChange={field.onChange}
-                                  onBlur={field.onBlur}
-                                  step='0.01'
-                                  min={0}
-                                />
-                              </FormControl>
-                              <FormMessage />
-                            </FormItem>
-                          )}
-                        />
-                      </TableCell>
-                      <TableCell className='align-top'>
-                        <FormField
-                          control={form.control}
-                          name={`channels.${index}.auto_apply`}
-                          render={({ field }) => (
-                            <FormItem>
-                              <FormControl>
-                                <Switch
-                                  aria-label={t('Apply automatically')}
-                                  checked={field.value}
-                                  onCheckedChange={field.onChange}
-                                />
-                              </FormControl>
-                            </FormItem>
-                          )}
-                        />
-                      </TableCell>
-                      <TableCell className='align-top'>
-                        <Button
-                          type='button'
-                          variant='ghost'
-                          size='icon'
-                          aria-label={t('Remove channel')}
-                          onClick={() => rows.remove(index)}
-                        >
-                          <Trash2 aria-hidden='true' />
-                        </Button>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            )}
-            <div>
-              <Button
-                type='button'
-                variant='outline'
-                size='sm'
-                onClick={() => rows.append({ ...NEW_CHANNEL })}
-              >
-                <Plus aria-hidden='true' />
-                {t('Add channel')}
-              </Button>
-            </div>
-          </div>
+              step='0.01'
+              min={1}
+            />
+            <PriceSyncNumberField
+              form={form}
+              name='min_margin'
+              label={t('Minimum margin')}
+              description={t(
+                'Every markup must be at least 1 plus this, so 0.05 keeps 5% above the upstream cost. Markups that would not keep it cannot be saved.'
+              )}
+              step='0.01'
+            />
+            <PriceSyncNumberField
+              form={form}
+              name='max_drop_ratio'
+              label={t('Pause an upstream whose groups or models drop by')}
+              description={t(
+                'A share from 0 to 1 between two reads. Its channels wait until the counts recover or you accept the change. 0 turns this off.'
+              )}
+              step='0.05'
+            />
+            <PriceSyncNumberField
+              form={form}
+              name='max_removal_ratio'
+              label={t(
+                'Pause a channel that would lose more of its models than'
+              )}
+              description={t(
+                'A share from 0 to 1 in one round. The removals wait until you confirm them. 0 turns this off.'
+              )}
+              step='0.05'
+            />
+            <PriceSyncNumberField
+              form={form}
+              name='poll_seconds'
+              label={t('Change check interval (seconds)')}
+              description={t(
+                'How often the service asks whether settings, ratios or prices here changed. 5 to 600.'
+              )}
+              min={5}
+            />
+            <PriceSyncNumberField
+              form={form}
+              name='upstream_seconds'
+              label={t('Upstream read interval (seconds)')}
+              description={t(
+                'How often the upstream prices are read. 60 to 86400.'
+              )}
+              min={60}
+            />
+            <PriceSyncNumberField
+              form={form}
+              name='full_seconds'
+              label={t('Full check interval (seconds)')}
+              description={t(
+                'The longest the service goes without reading everything here. 600 to 604800.'
+              )}
+              min={600}
+            />
+          </SettingsFormGrid>
+
+          <UpstreamPriceSyncUpstreams form={form} />
+          <UpstreamPriceSyncTemplate form={form} />
+          <UpstreamPriceSyncNotify form={form} />
+          <UpstreamPriceSyncSyncedChannels form={form} />
         </SettingsForm>
       </Form>
+      <UpstreamPriceSyncCredentials upstreams={props.defaultValues.upstreams} />
       <UpstreamPriceSyncReport
         report={props.report}
         enabled={props.defaultValues.enabled}

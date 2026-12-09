@@ -36,6 +36,8 @@ export interface AccessTokenItem {
   last_used_at: number
   last_used_ip: string
   created_at: number
+  /** Refused unless the request comes from inside the server (brand). */
+  internal_only?: boolean
 }
 
 export interface LegacyAccessToken {

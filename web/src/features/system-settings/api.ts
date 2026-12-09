@@ -17,7 +17,17 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/api'
+import {
+  AuthOperationError,
+  authRequestOptions,
+  authResult,
+} from '@/lib/secure-verification'
+import { requireServerSuccess } from '@/lib/server-error-message'
 
+import type {
+  PriceSyncCredentials,
+  PriceSyncCredentialsUpdate,
+} from './models/lib/upstream-price-sync'
 import type {
   ConfirmPaymentComplianceResponse,
   FetchUpstreamRatiosRequest,
@@ -42,6 +52,54 @@ export async function getSystemOptions() {
 export async function updateSystemOption(request: UpdateOptionRequest) {
   const res = await api.put<UpdateOptionResponse>('/api/option/', request)
   return res.data
+}
+
+type PriceSyncCredentialsResponse = {
+  success: boolean
+  message?: string
+  data?: PriceSyncCredentials
+}
+
+// The price sync service's credentials: the console sends them and sees
+// their last characters only.
+export async function getPriceSyncCredentials() {
+  const res = await api.get<PriceSyncCredentialsResponse>(
+    '/api/option/price_sync/credentials'
+  )
+  return requireServerSuccess(res.data).data as PriceSyncCredentials
+}
+
+export async function updatePriceSyncCredentials(
+  update: PriceSyncCredentialsUpdate
+) {
+  const res = await api.put<PriceSyncCredentialsResponse>(
+    '/api/option/price_sync/credentials',
+    update
+  )
+  return requireServerSuccess(res.data).data as PriceSyncCredentials
+}
+
+// generatePriceSyncToken replaces the service's access token. The new token
+// goes to the service, never to the console.
+export async function generatePriceSyncToken(
+  proofToken: string,
+  signal: AbortSignal
+) {
+  const status = await authResult<PriceSyncCredentials>(
+    api.post(
+      '/api/option/price_sync/token',
+      {},
+      {
+        ...authRequestOptions,
+        headers: { 'X-Security-Proof': proofToken },
+        singleUseAuthorization: true,
+        signal,
+      }
+    ),
+    'Failed to generate token'
+  )
+  if (!status?.token) throw new AuthOperationError('Failed to generate token')
+  return status
 }
 
 export async function updatePasskeyDomains(

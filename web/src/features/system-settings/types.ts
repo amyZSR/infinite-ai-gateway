@@ -249,6 +249,18 @@ export type ModelSettings = {
   'model_list_setting.deepseek_native_enabled': boolean
   'model_list_setting.badges': string
   'upstream_price_sync.enabled': boolean
+  'upstream_price_sync.locked': boolean
+  'upstream_price_sync.sync_metadata': boolean
+  'upstream_price_sync.poll_seconds': number
+  'upstream_price_sync.upstream_seconds': number
+  'upstream_price_sync.full_seconds': number
+  'upstream_price_sync.default_markup': number
+  'upstream_price_sync.min_margin': number
+  'upstream_price_sync.max_drop_ratio': number
+  'upstream_price_sync.max_removal_ratio': number
+  'upstream_price_sync.upstreams': string
+  'upstream_price_sync.auto_channel': string
+  'upstream_price_sync.notify': string
   'upstream_price_sync.channels': string
   'upstream_price_sync.report': string
   ModelPrice: string

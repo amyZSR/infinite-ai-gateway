@@ -20,9 +20,22 @@ import type { TFunction } from 'i18next'
 import * as z from 'zod'
 
 // The price sync service of the deploy kit reads these settings and writes
-// its report; the server only stores and checks them.
+// its report; the server only stores and checks them. Credentials are not
+// settings: they go to the service in a file (see the credentials API below).
 export const PRICE_SYNC_KEYS = {
   enabled: 'upstream_price_sync.enabled',
+  locked: 'upstream_price_sync.locked',
+  sync_metadata: 'upstream_price_sync.sync_metadata',
+  poll_seconds: 'upstream_price_sync.poll_seconds',
+  upstream_seconds: 'upstream_price_sync.upstream_seconds',
+  full_seconds: 'upstream_price_sync.full_seconds',
+  default_markup: 'upstream_price_sync.default_markup',
+  min_margin: 'upstream_price_sync.min_margin',
+  max_drop_ratio: 'upstream_price_sync.max_drop_ratio',
+  max_removal_ratio: 'upstream_price_sync.max_removal_ratio',
+  upstreams: 'upstream_price_sync.upstreams',
+  auto_channel: 'upstream_price_sync.auto_channel',
+  notify: 'upstream_price_sync.notify',
   channels: 'upstream_price_sync.channels',
   command: 'upstream_price_sync.command',
   report: 'upstream_price_sync.report',
@@ -30,27 +43,174 @@ export const PRICE_SYNC_KEYS = {
 
 // The same rules as the server.
 export const PRICE_SYNC_MAX_MARKUP = 10
+export const PRICE_SYNC_NOTIFY_TYPES = [
+  'prices',
+  'models',
+  'channels',
+  'relay_keys',
+  'locks',
+  'alerts',
+] as const
+export type PriceSyncNotifyType = (typeof PRICE_SYNC_NOTIFY_TYPES)[number]
+
+const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/
+const BASE_URL_PATTERN = /^https?:\/\/[^\s/?#@]+(\/[^\s?#]*[^\s/?#])?$/
+
+const trimmed = (value: string) => value.trim() === value
+
+const upstreamSchema = z.object({
+  id: z
+    .string()
+    .regex(ID_PATTERN, 'Use lowercase letters, digits and dashes, up to 32'),
+  name: z
+    .string()
+    .min(1, 'Enter a name')
+    .max(64, 'The name is at most 64 characters')
+    .refine(trimmed, { message: 'Remove the leading and trailing spaces' }),
+  base_url: z
+    .string()
+    .max(256, 'The address is at most 256 characters')
+    .regex(
+      BASE_URL_PATTERN,
+      'Enter an http or https address without a trailing slash'
+    ),
+  enabled: z.boolean(),
+  auto_create: z.boolean(),
+  user_id: z.number().int().min(0, 'The user ID must be 0 or more'),
+  group_prefix: z
+    .string()
+    .max(32, 'The group prefix is at most 32 characters')
+    .refine((value) => trimmed(value) && !value.includes(','), {
+      message: 'No commas or spaces at either end',
+    }),
+  // Comma-separated in the form, a list once saved.
+  excluded_groups: z.string(),
+})
 
 const channelSchema = z.object({
   channel_id: z.number().int().positive('Select a channel'),
+  // Empty finds the upstream by the channel's API address.
+  upstream_id: z.string(),
   upstream_group: z
     .string()
     .min(1, 'Enter the upstream group')
     .max(64, 'The upstream group name is at most 64 characters')
-    .refine((value) => value.trim() === value, {
+    .refine((value) => trimmed(value) && !value.includes(','), {
       message: 'Remove the leading and trailing spaces',
     }),
+  // 0 uses the default markup.
   markup: z
     .number()
-    .min(1, 'The markup must be from 1 to 10')
-    .max(PRICE_SYNC_MAX_MARKUP, 'The markup must be from 1 to 10'),
+    .refine(
+      (value) => value === 0 || (value >= 1 && value <= PRICE_SYNC_MAX_MARKUP),
+      { message: 'The markup must be from 1 to 10' }
+    ),
   max_ratio: z.number().min(0, 'The ratio limit must be 0 or more'),
   auto_apply: z.boolean(),
+  auto_created: z.boolean(),
 })
 
+function isGroupTypes(value: unknown): value is Record<string, number> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.entries(value).every(
+      ([group, type]) =>
+        group.trim() !== '' && Number.isInteger(type) && Number(type) > 0
+    )
+  )
+}
+
 export const priceSyncSettingsSchema = z
-  .object({ enabled: z.boolean(), channels: z.array(channelSchema) })
+  .object({
+    enabled: z.boolean(),
+    locked: z.boolean(),
+    sync_metadata: z.boolean(),
+    poll_seconds: z
+      .number()
+      .int('Enter a whole number')
+      .min(5, 'From 5 to 600 seconds')
+      .max(600, 'From 5 to 600 seconds'),
+    upstream_seconds: z
+      .number()
+      .int('Enter a whole number')
+      .min(60, 'From 60 to 86400 seconds')
+      .max(86400, 'From 60 to 86400 seconds'),
+    full_seconds: z
+      .number()
+      .int('Enter a whole number')
+      .min(600, 'From 600 to 604800 seconds')
+      .max(604800, 'From 600 to 604800 seconds'),
+    default_markup: z
+      .number()
+      .min(1, 'The markup must be from 1 to 10')
+      .max(PRICE_SYNC_MAX_MARKUP, 'The markup must be from 1 to 10'),
+    min_margin: z
+      .number()
+      .min(0, 'The minimum margin must be from 0 to 10')
+      .max(10, 'The minimum margin must be from 0 to 10'),
+    max_drop_ratio: z
+      .number()
+      .min(0, 'The share must be from 0 to 1')
+      .max(1, 'The share must be from 0 to 1'),
+    max_removal_ratio: z
+      .number()
+      .min(0, 'The share must be from 0 to 1')
+      .max(1, 'The share must be from 0 to 1'),
+    upstreams: z.array(upstreamSchema),
+    auto_channel: z.object({
+      type: z.number().int().positive('Choose a channel type'),
+      priority: z.number().int('Enter a whole number'),
+      weight: z
+        .number()
+        .int('Enter a whole number')
+        .min(0, 'From 0 to 10000')
+        .max(10000, 'From 0 to 10000'),
+      relay_key_daily_usd: z
+        .number()
+        .min(0, 'From 0 to 1000000 USD')
+        .max(1_000_000, 'From 0 to 1000000 USD'),
+      token_prefix: z
+        .string()
+        .min(1, 'Enter a prefix of up to 20 characters')
+        .max(20, 'Enter a prefix of up to 20 characters')
+        .refine(trimmed, { message: 'Remove the leading and trailing spaces' }),
+      group_types: z.string().superRefine((value, ctx) => {
+        if (value.trim() === '') return
+        try {
+          if (isGroupTypes(JSON.parse(value))) return
+        } catch {
+          // reported below
+        }
+        ctx.addIssue({
+          code: 'custom',
+          message:
+            'Enter a JSON object that maps upstream group names to channel type numbers',
+        })
+      }),
+    }),
+    notify: z.object({
+      enabled: z.boolean(),
+      types: z.array(z.enum(PRICE_SYNC_NOTIFY_TYPES)),
+      digest_minutes: z
+        .number()
+        .int('Enter a whole number')
+        .min(0, 'From 0 to 1440 minutes')
+        .max(1440, 'From 0 to 1440 minutes'),
+      from: z.string().max(256, 'The sender is at most 256 characters'),
+    }),
+    channels: z.array(channelSchema),
+  })
   .superRefine((value, ctx) => {
+    const minimum = 1 + value.min_margin
+    if (value.default_markup < minimum - 1e-9) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['default_markup'],
+        message: 'The markup must keep the minimum margin',
+      })
+    }
     const seen = new Set<number>()
     value.channels.forEach((channel, index) => {
       if (seen.has(channel.channel_id)) {
@@ -61,27 +221,311 @@ export const priceSyncSettingsSchema = z
         })
       }
       seen.add(channel.channel_id)
+      if (channel.markup !== 0 && channel.markup < minimum - 1e-9) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['channels', index, 'markup'],
+          message: 'The markup must keep the minimum margin',
+        })
+      }
+    })
+    const ids = new Set<string>()
+    const addresses = new Set<string>()
+    value.upstreams.forEach((upstream, index) => {
+      if (ids.has(upstream.id)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['upstreams', index, 'id'],
+          message: 'Each upstream needs its own ID',
+        })
+      }
+      if (addresses.has(upstream.base_url)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['upstreams', index, 'base_url'],
+          message: 'Another upstream has this address',
+        })
+      }
+      ids.add(upstream.id)
+      addresses.add(upstream.base_url)
     })
   })
 
 export type PriceSyncSettings = z.infer<typeof priceSyncSettingsSchema>
 export type PriceSyncChannel = PriceSyncSettings['channels'][number]
+export type PriceSyncUpstream = PriceSyncSettings['upstreams'][number]
+
+export const DEFAULT_PRICE_SYNC_SETTINGS: PriceSyncSettings = {
+  enabled: false,
+  locked: false,
+  sync_metadata: true,
+  poll_seconds: 15,
+  upstream_seconds: 300,
+  full_seconds: 3600,
+  default_markup: 1.3,
+  min_margin: 0.05,
+  max_drop_ratio: 0.5,
+  max_removal_ratio: 0.5,
+  upstreams: [],
+  auto_channel: {
+    type: 60,
+    priority: 0,
+    weight: 0,
+    relay_key_daily_usd: 50,
+    token_prefix: 'price-sync-',
+    group_types: '',
+  },
+  notify: {
+    enabled: false,
+    types: [...PRICE_SYNC_NOTIFY_TYPES],
+    digest_minutes: 60,
+    from: '',
+  },
+  channels: [],
+}
+
+function parseJson(raw: unknown): unknown {
+  if (typeof raw !== 'string') return null
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
+}
+
+function list<T>(value: unknown): T[] {
+  return Array.isArray(value) ? (value as T[]) : []
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+function numberOr(value: unknown, fallback: number): number {
+  const parsed = typeof value === 'string' ? Number(value) : value
+  return typeof parsed === 'number' && Number.isFinite(parsed)
+    ? parsed
+    : fallback
+}
+
+function textOr(value: unknown, fallback: string): string {
+  return typeof value === 'string' ? value : fallback
+}
+
+// splitList reads a comma-separated list, such as group names or email
+// addresses; Chinese commas count too.
+export function splitList(value: string): string[] {
+  return [
+    ...new Set(
+      value
+        .split(/[,，\n]/)
+        .map((item) => item.trim())
+        .filter(Boolean)
+    ),
+  ]
+}
+
+export type PriceSyncOptionValues = Record<
+  (typeof PRICE_SYNC_KEYS)[keyof typeof PRICE_SYNC_KEYS],
+  unknown
+>
+
+// priceSyncSettingsFromOptions turns the stored options into form values;
+// anything missing or unreadable reads as the default.
+export function priceSyncSettingsFromOptions(
+  options: Partial<PriceSyncOptionValues>
+): PriceSyncSettings {
+  const defaults = DEFAULT_PRICE_SYNC_SETTINGS
+  const autoChannel = record(parseJson(options[PRICE_SYNC_KEYS.auto_channel]))
+  const notify = record(parseJson(options[PRICE_SYNC_KEYS.notify]))
+  const groupTypes = record(autoChannel.group_types)
+  const types = list<string>(notify.types).filter(
+    (kind): kind is PriceSyncNotifyType =>
+      (PRICE_SYNC_NOTIFY_TYPES as readonly string[]).includes(kind)
+  )
+  return {
+    enabled: options[PRICE_SYNC_KEYS.enabled] === true,
+    locked: options[PRICE_SYNC_KEYS.locked] === true,
+    sync_metadata: options[PRICE_SYNC_KEYS.sync_metadata] !== false,
+    poll_seconds: numberOr(
+      options[PRICE_SYNC_KEYS.poll_seconds],
+      defaults.poll_seconds
+    ),
+    upstream_seconds: numberOr(
+      options[PRICE_SYNC_KEYS.upstream_seconds],
+      defaults.upstream_seconds
+    ),
+    full_seconds: numberOr(
+      options[PRICE_SYNC_KEYS.full_seconds],
+      defaults.full_seconds
+    ),
+    default_markup: numberOr(
+      options[PRICE_SYNC_KEYS.default_markup],
+      defaults.default_markup
+    ),
+    min_margin: numberOr(
+      options[PRICE_SYNC_KEYS.min_margin],
+      defaults.min_margin
+    ),
+    max_drop_ratio: numberOr(
+      options[PRICE_SYNC_KEYS.max_drop_ratio],
+      defaults.max_drop_ratio
+    ),
+    max_removal_ratio: numberOr(
+      options[PRICE_SYNC_KEYS.max_removal_ratio],
+      defaults.max_removal_ratio
+    ),
+    upstreams: list<Record<string, unknown>>(
+      parseJson(options[PRICE_SYNC_KEYS.upstreams])
+    )
+      .filter((item) => typeof item?.id === 'string')
+      .map((item) => ({
+        id: String(item.id),
+        name: textOr(item.name, ''),
+        base_url: textOr(item.base_url, ''),
+        enabled: item.enabled === true,
+        auto_create: item.auto_create === true,
+        user_id: numberOr(item.user_id, 0),
+        group_prefix: textOr(item.group_prefix, ''),
+        excluded_groups: list<string>(item.excluded_groups).join(', '),
+      })),
+    auto_channel: {
+      type: numberOr(autoChannel.type, defaults.auto_channel.type),
+      priority: numberOr(autoChannel.priority, 0),
+      weight: numberOr(autoChannel.weight, 0),
+      relay_key_daily_usd: numberOr(
+        autoChannel.relay_key_daily_usd,
+        defaults.auto_channel.relay_key_daily_usd
+      ),
+      token_prefix: textOr(
+        autoChannel.token_prefix,
+        defaults.auto_channel.token_prefix
+      ),
+      group_types:
+        Object.keys(groupTypes).length > 0
+          ? JSON.stringify(groupTypes, null, 2)
+          : '',
+    },
+    notify: {
+      enabled: notify.enabled === true,
+      types: Array.isArray(notify.types) ? types : defaults.notify.types,
+      digest_minutes: numberOr(
+        notify.digest_minutes,
+        defaults.notify.digest_minutes
+      ),
+      from: textOr(notify.from, ''),
+    },
+    channels: list<Record<string, unknown>>(
+      parseJson(options[PRICE_SYNC_KEYS.channels])
+    )
+      .filter((item) => typeof item?.channel_id === 'number')
+      .map((item) => ({
+        channel_id: Number(item.channel_id),
+        upstream_id: textOr(item.upstream_id, ''),
+        upstream_group: textOr(item.upstream_group, ''),
+        markup: numberOr(item.markup, 0),
+        max_ratio: numberOr(item.max_ratio, 0),
+        auto_apply: item.auto_apply === true,
+        auto_created: item.auto_created === true,
+      })),
+  }
+}
+
+// priceSyncOptionValues is what each setting saves as.
+export function priceSyncOptionValues(
+  values: PriceSyncSettings
+): Record<string, string | number | boolean> {
+  return {
+    [PRICE_SYNC_KEYS.enabled]: values.enabled,
+    [PRICE_SYNC_KEYS.locked]: values.locked,
+    [PRICE_SYNC_KEYS.sync_metadata]: values.sync_metadata,
+    [PRICE_SYNC_KEYS.poll_seconds]: values.poll_seconds,
+    [PRICE_SYNC_KEYS.upstream_seconds]: values.upstream_seconds,
+    [PRICE_SYNC_KEYS.full_seconds]: values.full_seconds,
+    [PRICE_SYNC_KEYS.default_markup]: values.default_markup,
+    [PRICE_SYNC_KEYS.min_margin]: values.min_margin,
+    [PRICE_SYNC_KEYS.max_drop_ratio]: values.max_drop_ratio,
+    [PRICE_SYNC_KEYS.max_removal_ratio]: values.max_removal_ratio,
+    [PRICE_SYNC_KEYS.upstreams]: JSON.stringify(
+      values.upstreams.map((upstream) => ({
+        id: upstream.id,
+        name: upstream.name,
+        base_url: upstream.base_url,
+        enabled: upstream.enabled,
+        auto_create: upstream.auto_create,
+        ...(upstream.user_id > 0 ? { user_id: upstream.user_id } : {}),
+        ...(upstream.group_prefix
+          ? { group_prefix: upstream.group_prefix }
+          : {}),
+        excluded_groups: splitList(upstream.excluded_groups),
+      }))
+    ),
+    [PRICE_SYNC_KEYS.auto_channel]: JSON.stringify({
+      type: values.auto_channel.type,
+      priority: values.auto_channel.priority,
+      weight: values.auto_channel.weight,
+      group_types:
+        values.auto_channel.group_types.trim() === ''
+          ? {}
+          : JSON.parse(values.auto_channel.group_types),
+      relay_key_daily_usd: values.auto_channel.relay_key_daily_usd,
+      token_prefix: values.auto_channel.token_prefix,
+    }),
+    [PRICE_SYNC_KEYS.notify]: JSON.stringify(values.notify),
+    [PRICE_SYNC_KEYS.channels]: JSON.stringify(
+      values.channels.map((channel) => ({
+        channel_id: channel.channel_id,
+        ...(channel.upstream_id ? { upstream_id: channel.upstream_id } : {}),
+        upstream_group: channel.upstream_group,
+        markup: channel.markup,
+        max_ratio: channel.max_ratio,
+        auto_apply: channel.auto_apply,
+        ...(channel.auto_created ? { auto_created: true } : {}),
+      }))
+    ),
+  }
+}
+
+// priceSyncUpdates lists the settings that changed, in an order the server
+// accepts: a lower minimum margin is saved first, so markups it allows can
+// follow; a higher one last, after the markups it needs.
+export function priceSyncUpdates(
+  values: PriceSyncSettings,
+  saved: PriceSyncSettings
+): Array<{ key: string; value: string | number | boolean }> {
+  const next = priceSyncOptionValues(values)
+  const before = priceSyncOptionValues(saved)
+  const changed = Object.keys(next)
+    .filter((key) => next[key] !== before[key])
+    .map((key) => ({ key, value: next[key] }))
+  const margin = changed.find((item) => item.key === PRICE_SYNC_KEYS.min_margin)
+  if (!margin) return changed
+  const rest = changed.filter((item) => item !== margin)
+  return values.min_margin < saved.min_margin
+    ? [margin, ...rest]
+    : [...rest, margin]
+}
 
 export type PriceSyncAction =
   | 'check'
   | 'apply'
   | 'confirm_removals'
   | 'acknowledge_alerts'
+  | 'accept_drop'
+  | 'test_notify'
 
 export type PriceSyncCommand = {
   id: string
   action: PriceSyncAction
   channel_ids?: number[]
   removal_id?: string
+  upstream_id?: string
   requested_at: number
 }
 
-type Params = Record<string, string | number | null>
+type Params = Record<string, string | number | boolean | null>
 
 export type PriceSyncAlert = {
   key: string
@@ -95,9 +539,15 @@ export type PriceSyncChannelRow = {
   channel_id: number
   name: string
   group: string
+  upstream_id: string | null
   upstream_group: string
+  auto_created: boolean
+  locked: boolean
+  status: number | null
+  disabled_reason: string | null
   state: 'in_step' | 'pending' | 'skipped'
   issue: string | null
+  markup: number | null
   ratio: { cost: number; current: number | null; target: number } | null
   add: string[]
   remove: Array<{ model: string; reason: string }>
@@ -106,58 +556,126 @@ export type PriceSyncChannelRow = {
   prices: Array<{ model: string; direction: string; state: string }>
 }
 
+export type PriceSyncAdmission = {
+  upstream_id: string | null
+  url: string
+  group: string
+  downstream_group: string
+  models: number
+  priceable: number
+  cost: number
+  target: number
+  state:
+    | 'synced'
+    | 'locked'
+    | 'candidate'
+    | 'adopt'
+    | 'not_admitted'
+    | 'excluded'
+    | 'unmapped'
+  reason: string | null
+  channel_id: number | null
+}
+
+export type PriceSyncUpstreamState = {
+  id: string | null
+  name: string | null
+  url: string
+  ok: boolean
+  code: string | null
+  groups: number | null
+  models: number | null
+  has_token: boolean
+  token_error: string | null
+  drop: {
+    groups_from: number
+    groups_to: number
+    models_from: number
+    models_to: number
+  } | null
+}
+
+export type PriceSyncRemoval = {
+  id: string
+  channel_id: number
+  total: number
+  items: Array<{ model: string; reason: string }>
+}
+
+export type PriceSyncRelayKey = {
+  url: string
+  group: string
+  name: string
+  unlimited: boolean
+  left_usd: number | null
+  daily_usd: number | null
+}
+
 export type PriceSyncReport = {
   checked_at: number
   upstream_checked_at: number
   enabled: boolean
-  upstreams: Array<{ url: string; ok: boolean; code?: string }>
+  locked: boolean
+  credentials: { token: boolean; problem: string | null } | null
+  upstreams: PriceSyncUpstreamState[]
   channels: PriceSyncChannelRow[]
-  removal: {
-    id: string
-    items: Array<{ channel_id: number; model: string; reason: string }>
-  } | null
-  unmapped_groups: Array<{ group: string; ratio: number; models: number }>
+  removals: PriceSyncRemoval[]
+  admission: PriceSyncAdmission[]
+  relay_keys: PriceSyncRelayKey[]
   alerts: PriceSyncAlert[]
+  notify: {
+    ready: boolean
+    queued: number
+    last_sent_at: number
+    last_error: string | null
+  } | null
   last_command: {
     id: string
     action: PriceSyncAction
     done_at: number
     ok: boolean
     code?: string
+    message?: string
   } | null
   history: Array<{ at: number; code: string; params: Params }>
 }
 
-function parseJson(raw: string): unknown {
-  try {
-    return JSON.parse(raw)
-  } catch {
-    return null
-  }
-}
-
-function list<T>(value: unknown): T[] {
-  return Array.isArray(value) ? (value as T[]) : []
-}
-
-export function parsePriceSyncChannels(raw: string): PriceSyncChannel[] {
-  return list<PriceSyncChannel>(parseJson(raw)).filter(
-    (channel) => typeof channel?.channel_id === 'number'
-  )
-}
-
-// The report is written by the service: anything missing reads as empty.
+// The report is written by the service: anything missing reads as empty. A
+// report from the service before upstreams were listed has one removal list.
 export function parsePriceSyncReport(raw: string): PriceSyncReport | null {
   const value = parseJson(raw)
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return null
   }
-  const report = value as Partial<PriceSyncReport>
+  const report = value as Partial<PriceSyncReport> & {
+    removal?: {
+      id: string
+      items: Array<{ channel_id: number; model: string; reason: string }>
+    } | null
+  }
+  const removals = list<PriceSyncRemoval>(report.removals)
+  if (report.removal && Array.isArray(report.removal.items)) {
+    const legacy = report.removal
+    const byChannel = new Map<number, PriceSyncRemoval>()
+    for (const item of legacy.items) {
+      const entry = byChannel.get(item.channel_id) ?? {
+        id: legacy.id,
+        channel_id: item.channel_id,
+        total: 0,
+        items: [],
+      }
+      entry.items.push({ model: item.model, reason: item.reason })
+      byChannel.set(item.channel_id, entry)
+    }
+    removals.push(...byChannel.values())
+  }
   return {
     checked_at: Number(report.checked_at) || 0,
     upstream_checked_at: Number(report.upstream_checked_at) || 0,
     enabled: report.enabled === true,
-    upstreams: list(report.upstreams),
+    locked: report.locked === true,
+    credentials: report.credentials ?? null,
+    upstreams: list<PriceSyncUpstreamState>(report.upstreams),
     channels: list<PriceSyncChannelRow>(report.channels).map((row) => ({
       ...row,
       add: list(row.add),
@@ -166,15 +684,14 @@ export function parsePriceSyncReport(raw: string): PriceSyncReport | null {
       blocked: list(row.blocked),
       prices: list(row.prices),
     })),
-    removal:
-      report.removal && Array.isArray(report.removal.items)
-        ? report.removal
-        : null,
-    unmapped_groups: list(report.unmapped_groups),
+    removals,
+    admission: list<PriceSyncAdmission>(report.admission),
+    relay_keys: list<PriceSyncRelayKey>(report.relay_keys),
     alerts: list<PriceSyncAlert>(report.alerts).map((alert) => ({
       ...alert,
       params: alert.params ?? {},
     })),
+    notify: report.notify ?? null,
     last_command: report.last_command ?? null,
     history: list<PriceSyncReport['history'][number]>(report.history).map(
       (entry) => ({ ...entry, params: entry.params ?? {} })
@@ -189,6 +706,31 @@ export function parsePriceSyncCommand(raw: string): PriceSyncCommand | null {
     : null
 }
 
+// ---------- credentials ----------
+
+export type PriceSyncCredentials = {
+  available: boolean
+  token: {
+    id: number
+    hint: string
+    created_at: number
+    expires_at: number
+    active: boolean
+  } | null
+  token_scopes: string[]
+  upstream_tokens: Record<string, string>
+  resend_key: string
+  recipients: string[]
+}
+
+export type PriceSyncCredentialsUpdate = {
+  upstream_tokens?: Record<string, string>
+  resend_key?: string
+  recipients?: string[]
+}
+
+// ---------- text ----------
+
 export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
   const params = alert.params
   switch (alert.code) {
@@ -197,8 +739,21 @@ export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
         'The markup of channel {{channel}} is below 1, so the sync round stopped',
         params
       )
+    case 'markup_below_margin':
+      return t(
+        'The markup {{markup}} of channel {{channel}} does not keep the minimum margin; the channel is still synced, raise its markup',
+        params
+      )
     case 'channel_missing':
-      return t('Channel {{channel}} does not exist', params)
+      return t(
+        'Channel {{channel}} does not exist any more. Its upstream group {{group}} is not synced or created again; to resell it again, remove the channel from the synced channels',
+        params
+      )
+    case 'upstream_missing':
+      return t(
+        'The upstream of channel {{channel}} was removed from the upstreams',
+        params
+      )
     case 'several_groups':
       return t(
         'Channel {{channel}} serves several groups and cannot be synced',
@@ -210,6 +765,16 @@ export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
       return t('Channel {{channel}} has no API address', params)
     case 'upstream_unreachable':
       return t('The upstream prices at {{url}} cannot be read', params)
+    case 'upstream_dropped':
+      return t(
+        'Upstream {{url}} went from {{groups_from}} groups and {{models_from}} models to {{groups_to}} and {{models_to}}, more than the pause share, so its channels are paused. If the upstream really removed them, accept the change',
+        params
+      )
+    case 'upstream_token_refused':
+      return t(
+        'Upstream {{upstream}} refused its access token ({{message}}): prices are read as public data, and channels cannot be created. Set a new token',
+        params
+      )
     case 'upstream_group_missing':
       return t(
         'The upstream no longer has group {{group}}; channel {{channel}} was left as it is',
@@ -217,7 +782,7 @@ export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
       )
     case 'channel_empty':
       return t(
-        'Channel {{channel}} (upstream group {{group}}) would have no models left, and the console API cannot save an empty model list. Disable the channel or take it off the synced channels',
+        'Channel {{channel}} (upstream group {{group}}) would have no models left and is locked, so it was not disabled. Disable it or take it off the synced channels',
         params
       )
     case 'channel_empty_unpriced':
@@ -234,7 +799,7 @@ export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
       return t('The price of {{model}} here cannot be read', params)
     case 'price_held':
       return t(
-        '{{model}} got cheaper or changed its pricing upstream, but other channels sell it too, so its price was left as it is',
+        '{{model}} got cheaper or changed its pricing upstream, but other channels (not synced, or locked) sell it too, so its price was left as it is',
         params
       )
     case 'price_raised_shared':
@@ -242,9 +807,9 @@ export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
         '{{model}} got more expensive upstream and its price was raised; other channels sell it too, so check their costs',
         params
       )
-    case 'removal_needs_confirmation':
+    case 'removal_held':
       return t(
-        '{{count}} models would leave synced channels at once; review and confirm the removals',
+        'Channel {{channel}} would lose {{count}} of its {{total}} models at once, more than the pause share, which can mean the upstream is having trouble. Review and confirm the removals',
         params
       )
     case 'ratio_cut_large':
@@ -255,6 +820,11 @@ export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
     case 'ratio_over_limit':
       return t(
         'The ratio of group {{group}} is {{ratio}}, above its limit of {{limit}}; it still follows the upstream',
+        params
+      )
+    case 'margin_low':
+      return t(
+        'Group {{group}} is locked and its ratio {{ratio}} is below the upstream cost of {{cost}} plus the minimum margin',
         params
       )
     case 'special_ratio_below_cost':
@@ -275,6 +845,35 @@ export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
     case 'group_ratios_differ':
       return t(
         'The two stored copies of the group ratios differ; save the group ratios once to align them'
+      )
+    case 'group_taken':
+      return t(
+        'Group {{group}} already has another channel, so no channel was created for upstream group {{upstream_group}}. To sync that channel, add it to the synced channels; to sell both, give the upstream a group prefix',
+        params
+      )
+    case 'relay_key_failed':
+      return t(
+        'No relay key could be created upstream for group {{group}}: {{message}}',
+        params
+      )
+    case 'channel_create_failed':
+      return t(
+        'No channel could be created for upstream group {{group}}: {{message}}',
+        params
+      )
+    case 'relay_key_low':
+      return t(
+        'The relay key of group {{group}} has {{left_usd}} USD left today of {{daily_usd}}',
+        params
+      )
+    case 'relay_key_exhausted':
+      return t(
+        'The relay key of group {{group}} used up today’s limit; it resets tomorrow, or raise the daily limit',
+        params
+      )
+    case 'channel_tests_off':
+      return t(
+        'Channels are created automatically, but scheduled channel tests, disabling on failure or re-enabling on success are off in the channel health settings'
       )
     case 'model_blocked':
       return t(
@@ -301,6 +900,12 @@ export function priceSyncIssueText(t: TFunction, issue: string) {
   switch (issue) {
     case 'channel_missing':
       return t('Channel not found')
+    case 'upstream_missing':
+      return t('Upstream removed')
+    case 'upstream_disabled':
+      return t('Upstream turned off')
+    case 'upstream_dropped':
+      return t('Upstream paused')
     case 'several_groups':
       return t('Serves several groups')
     case 'model_mapping':
@@ -333,6 +938,12 @@ export function priceSyncReasonText(t: TFunction, reason: string) {
       return t('Priced by token ratios upstream')
     case 'upstream_conflict':
       return t('Upstreams disagree on its price')
+    case 'group_gone':
+      return t('Upstream group gone')
+    case 'emptied':
+      return t('All its models are gone')
+    case 'new':
+      return t('New, opens once its prices are set')
     default:
       return reason
   }
@@ -348,6 +959,39 @@ export function priceSyncDirectionText(t: TFunction, direction: string) {
       return t('Same price, new wording')
     default:
       return t('Price change')
+  }
+}
+
+export function priceSyncAdmissionText(
+  t: TFunction,
+  entry: Pick<PriceSyncAdmission, 'state' | 'reason'>
+) {
+  switch (entry.state) {
+    case 'synced':
+      return t('Synced')
+    case 'locked':
+      return t('Locked')
+    case 'candidate':
+      return t('Channel to be created')
+    case 'adopt':
+      return t('Channel to be listed again')
+    case 'excluded':
+      return t('Excluded')
+    case 'unmapped':
+      return t('Not resold')
+    case 'not_admitted':
+      switch (entry.reason) {
+        case 'empty':
+          return t('Not resold: no models')
+        case 'unpriceable':
+          return t('Not resold: no model can be priced here')
+        case 'group_taken':
+          return t('Not resold: the group has another channel')
+        default:
+          return t('Not resold')
+      }
+    default:
+      return entry.state
   }
 }
 
@@ -373,6 +1017,47 @@ export function priceSyncHistoryText(
       })
     case 'group_ratios_aligned':
       return t('The two copies of the group ratios were aligned')
+    case 'channel_created':
+      return t(
+        'Created channel {{channel}} for upstream group {{upstream_group}}: group {{group}}, {{models}} models, ratio {{ratio}}',
+        params
+      )
+    case 'channel_adopted':
+      return t(
+        'Listed channel {{channel_id}} again for upstream group {{upstream_group}}',
+        params
+      )
+    case 'channel_enabled':
+      return t('Enabled channel {{channel}} ({{reason}})', {
+        ...params,
+        reason: priceSyncReasonText(t, String(params.reason ?? '')),
+      })
+    case 'channel_disabled':
+      return t('Disabled channel {{channel}} ({{reason}})', {
+        ...params,
+        reason: priceSyncReasonText(t, String(params.reason ?? '')),
+      })
+    case 'usable_group_added':
+      return t('Users can now choose group {{group}}', params)
+    case 'relay_key_created':
+      return t(
+        'Created relay key {{name}} upstream for group {{group}}',
+        params
+      )
+    case 'lock_changed':
+      if (params.scope === 'global') {
+        return params.locked
+          ? t('Global lock turned on')
+          : t('Global lock turned off')
+      }
+      return params.locked
+        ? t('Channel {{channel}} locked', params)
+        : t('Channel {{channel}} unlocked', params)
+    case 'metadata_updated':
+      return t(
+        'Model details synced: {{models}} models, {{vendors}} new vendors',
+        params
+      )
     default:
       return entry.code
   }
@@ -390,6 +1075,16 @@ export function priceSyncCommandResultText(
       return t('The service picked the request up too late; send it again')
     case 'removals_changed':
       return t('The removals changed meanwhile; review them again')
+    case 'unknown_upstream':
+      return t('That upstream is no longer listed')
+    case 'notify_not_configured':
+      return t(
+        'Set the sending key, the recipients and a sender first (the sender defaults to the console’s Resend sender)'
+      )
+    case 'notify_failed':
+      return t('The test email could not be sent: {{message}}', {
+        message: result.message ?? '',
+      })
     default:
       return t('The service could not finish the request')
   }

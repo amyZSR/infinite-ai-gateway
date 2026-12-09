@@ -26,41 +26,95 @@ import { api } from '@/lib/api'
 
 import { SettingsPageProvider } from '../../components/settings-page-context'
 import {
+  DEFAULT_PRICE_SYNC_SETTINGS,
   parsePriceSyncReport,
+  priceSyncOptionValues,
   type PriceSyncReport,
   type PriceSyncSettings,
 } from '../lib/upstream-price-sync'
 import { UpstreamPriceSyncCard } from '../upstream-price-sync-card'
 
 const SYNCED: PriceSyncSettings = {
+  ...DEFAULT_PRICE_SYNC_SETTINGS,
   enabled: true,
+  upstreams: [
+    {
+      id: 'main',
+      name: 'Main',
+      base_url: 'https://upstream.example',
+      enabled: true,
+      auto_create: true,
+      user_id: 0,
+      group_prefix: '',
+      excluded_groups: '',
+    },
+  ],
   channels: [
     {
       channel_id: 3,
+      upstream_id: '',
       upstream_group: 'GPT-Plus',
       markup: 1.3,
       max_ratio: 1,
       auto_apply: true,
+      auto_created: false,
     },
   ],
 }
 
 // A report as the price sync service writes it: one channel in step, one
-// alert, and removals that wait for confirmation.
+// alert, removals that wait for confirmation, an upstream paused after a
+// drop, and a group that is not resold.
 const REPORT = parsePriceSyncReport(
   JSON.stringify({
-    version: 1,
+    version: 2,
     checked_at: 1765000000,
     upstream_checked_at: 1765000300,
     enabled: true,
+    locked: false,
+    upstreams: [
+      {
+        id: 'main',
+        name: 'Main',
+        url: 'https://upstream.example',
+        ok: false,
+        code: 'upstream_dropped',
+        groups: null,
+        models: null,
+        has_token: true,
+        token_error: null,
+        drop: { groups_from: 32, groups_to: 4, models_from: 109, models_to: 9 },
+      },
+    ],
+    admission: [
+      {
+        upstream_id: 'main',
+        url: 'https://upstream.example',
+        group: 'Sora',
+        downstream_group: 'Sora',
+        models: 3,
+        priceable: 0,
+        cost: 1,
+        target: 1.3,
+        state: 'not_admitted',
+        reason: 'unpriceable',
+        channel_id: null,
+      },
+    ],
     channels: [
       {
         channel_id: 3,
         name: 'Upstream GPT-Plus',
         group: 'GPT-Plus',
+        upstream_id: 'main',
         upstream_group: 'GPT-Plus',
+        auto_created: false,
+        locked: false,
+        status: 1,
+        disabled_reason: null,
         state: 'in_step',
         issue: null,
+        markup: 1.3,
         ratio: { cost: 0.05, current: 0.065, target: 0.065 },
         add: [],
         remove: [],
@@ -69,10 +123,14 @@ const REPORT = parsePriceSyncReport(
         prices: [],
       },
     ],
-    removal: {
-      id: 'removal-1',
-      items: [{ channel_id: 3, model: 'gpt-4.1', reason: 'vanished' }],
-    },
+    removals: [
+      {
+        id: 'removal-1',
+        channel_id: 3,
+        total: 2,
+        items: [{ model: 'gpt-4.1', reason: 'vanished' }],
+      },
+    ],
     alerts: [
       {
         key: 'special_ratio_below_cost:vip',
@@ -87,6 +145,7 @@ const REPORT = parsePriceSyncReport(
         acknowledged: false,
       },
     ],
+    relay_keys: [],
     history: [],
   })
 )
@@ -122,6 +181,16 @@ function renderPriceSync(
   return userEvent.setup()
 }
 
+// The synced channels as the console stored them; a test changes it to play
+// the service adding a channel meanwhile.
+let storedChannels = ''
+
+function savedOptions(request: ReturnType<typeof vi.spyOn>) {
+  return request.mock.calls.map(
+    (call: unknown[]) => (call[1] as { key: string; value: unknown }).key
+  )
+}
+
 function sentCommand(request: ReturnType<typeof vi.spyOn>) {
   const body = request.mock.calls[0][1] as { key: string; value: string }
   expect(body.key).toBe('upstream_price_sync.command')
@@ -129,35 +198,65 @@ function sentCommand(request: ReturnType<typeof vi.spyOn>) {
 }
 
 beforeEach(() => {
-  vi.spyOn(api, 'get').mockResolvedValue({
-    data: {
-      success: true,
+  storedChannels = String(
+    priceSyncOptionValues(SYNCED)['upstream_price_sync.channels']
+  )
+  vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
+    if (url === '/api/option/') {
+      return {
+        data: {
+          success: true,
+          data: [
+            { key: 'upstream_price_sync.channels', value: storedChannels },
+          ],
+        },
+      }
+    }
+    if (url === '/api/option/price_sync/credentials') {
+      return {
+        data: {
+          success: true,
+          data: {
+            available: true,
+            token: null,
+            token_scopes: ['option:read'],
+            upstream_tokens: {},
+            resend_key: '',
+            recipients: [],
+          },
+        },
+      }
+    }
+    return {
       data: {
-        items: [{ id: 3, name: 'Upstream GPT-Plus', group: 'GPT-Plus' }],
-        total: 1,
+        success: true,
+        data: {
+          items: [{ id: 3, name: 'Upstream GPT-Plus', group: 'GPT-Plus' }],
+          total: 1,
+        },
       },
-    },
+    }
   })
 })
 
 afterEach(() => vi.restoreAllMocks())
 
 describe('Upstream price sync settings', () => {
-  it('refuses a markup below 1 without saving', async () => {
+  it('refuses a markup that does not keep the minimum margin, without saving', async () => {
     const request = vi.spyOn(api, 'put')
     const user = renderPriceSync()
 
     await user.clear(screen.getByLabelText('Markup'))
-    await user.type(screen.getByLabelText('Markup'), '0.9')
+    await user.type(screen.getByLabelText('Markup'), '1.01')
     await user.click(screen.getByRole('button', { name: 'Save Changes' }))
 
     expect(
-      await screen.findByText('The markup must be from 1 to 10')
+      await screen.findByText('The markup must keep the minimum margin')
     ).toBeInTheDocument()
     expect(request).not.toHaveBeenCalled()
   })
 
-  it('saves the synced channels as a JSON list', async () => {
+  it('saves a changed markup in the synced channel list', async () => {
     const request = vi
       .spyOn(api, 'put')
       .mockResolvedValue({ data: { success: true } })
@@ -171,8 +270,91 @@ describe('Upstream price sync settings', () => {
     const body = request.mock.calls[0][1] as { key: string; value: string }
     expect(body.key).toBe('upstream_price_sync.channels')
     expect(JSON.parse(body.value)).toEqual([
-      { ...SYNCED.channels[0], markup: 1.5 },
+      {
+        channel_id: 3,
+        upstream_group: 'GPT-Plus',
+        markup: 1.5,
+        max_ratio: 1,
+        auto_apply: true,
+      },
     ])
+  })
+
+  it('saves an emptied markup as 0, which uses the default markup', async () => {
+    const request = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = renderPriceSync()
+
+    await user.clear(screen.getByLabelText('Markup'))
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
+    const body = request.mock.calls[0][1] as { value: string }
+    expect(JSON.parse(body.value)[0].markup).toBe(0)
+  })
+
+  it('refuses to save the channels when the service changed them while the page was open', async () => {
+    storedChannels = JSON.stringify([
+      ...JSON.parse(storedChannels),
+      {
+        channel_id: 9,
+        upstream_id: 'main',
+        upstream_group: 'GLM',
+        markup: 0,
+        max_ratio: 0,
+        auto_apply: true,
+        auto_created: true,
+      },
+    ])
+    const request = vi.spyOn(api, 'put')
+    const user = renderPriceSync()
+
+    await user.clear(screen.getByLabelText('Markup'))
+    await user.type(screen.getByLabelText('Markup'), '1.5')
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() => expect(api.get).toHaveBeenCalledWith('/api/option/'))
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it('saves a lower minimum margin before the markup it allows', async () => {
+    const request = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = renderPriceSync()
+
+    await user.clear(screen.getByLabelText('Minimum margin'))
+    await user.type(screen.getByLabelText('Minimum margin'), '0')
+    await user.clear(screen.getByLabelText('Markup'))
+    await user.type(screen.getByLabelText('Markup'), '1.01')
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(2))
+    expect(savedOptions(request)).toEqual([
+      'upstream_price_sync.min_margin',
+      'upstream_price_sync.channels',
+    ])
+  })
+
+  it('locks a channel by turning off its automatic changes', async () => {
+    const request = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = renderPriceSync()
+
+    await user.click(screen.getByRole('switch', { name: 'Locked' }))
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
+    const body = request.mock.calls[0][1] as { value: string }
+    expect(JSON.parse(body.value)[0].auto_apply).toBe(false)
+  })
+
+  it('shows that the global lock is on', () => {
+    renderPriceSync({ ...SYNCED, locked: true })
+
+    expect(screen.getByText('The global lock is on')).toBeInTheDocument()
   })
 })
 
@@ -185,6 +367,14 @@ describe('Upstream price sync report', () => {
         'The special ratio 0.04 of user group vip in group GPT-Plus is below the upstream cost of 0.05',
         { exact: false }
       )
+    ).toBeInTheDocument()
+  })
+
+  it('says why an upstream group is not resold', () => {
+    renderPriceSync()
+
+    expect(
+      screen.getByText('Not resold: no model can be priced here')
     ).toBeInTheDocument()
   })
 
@@ -203,7 +393,7 @@ describe('Upstream price sync report', () => {
     ).toBeInTheDocument()
   })
 
-  it('confirms the removals it lists, by the id of that list', async () => {
+  it('confirms the removals of a channel, by the id of that list', async () => {
     const request = vi
       .spyOn(api, 'put')
       .mockResolvedValue({ data: { success: true } })
@@ -219,6 +409,21 @@ describe('Upstream price sync report', () => {
     expect(sentCommand(request)).toMatchObject({
       action: 'confirm_removals',
       removal_id: 'removal-1',
+    })
+  })
+
+  it('accepts the drop of a paused upstream, naming that upstream', async () => {
+    const request = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = renderPriceSync()
+
+    await user.click(screen.getByRole('button', { name: 'Accept the change' }))
+
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
+    expect(sentCommand(request)).toMatchObject({
+      action: 'accept_drop',
+      upstream_id: 'main',
     })
   })
 

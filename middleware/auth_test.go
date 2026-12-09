@@ -523,6 +523,66 @@ func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 	assert.Equal(t, http.StatusOK, middlewareBearerRequest(router, "/api/user/self", profile).Code, "the deadline only retires legacy tokens")
 }
 
+// The price sync service's token is internal-only: it works from loopback
+// and private addresses, and nowhere else, whatever a client claims in
+// X-Forwarded-For. Other tokens keep working from anywhere.
+func TestInternalOnlyAccessTokenFollowsTheClientAddress(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	gin.SetMode(gin.TestMode)
+	user := createMiddlewarePATUser(t, "internal-only-user", "internal-only-legacy")
+	internal, token := createMiddlewareScopedToken(t, user.Id, 0, "profile:read")
+	require.NoError(t, model.DB.Model(token).Update("internal_only", true).Error)
+	regular, _ := createMiddlewareScopedToken(t, user.Id, 0, "profile:read")
+
+	ok := func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"id": c.GetInt("id")}) }
+	router := gin.New()
+	require.NoError(t, router.SetTrustedProxies([]string{"172.16.0.0/12"}))
+	router.GET("/api/user/self", UserAuth(), ok)
+	router.GET("/api/pricing", TryUserAuth(), ok)
+	request := func(path, token, remote, forwarded string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = remote
+		req.Header.Set("Authorization", "Bearer "+token)
+		if forwarded != "" {
+			req.Header.Set("X-Forwarded-For", forwarded)
+		}
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		return response
+	}
+
+	for _, test := range []struct {
+		name, token, remote, forwarded string
+		status                         int
+	}{
+		{name: "from the server itself", token: internal, remote: "127.0.0.1:41000", status: http.StatusOK},
+		{name: "from a container on the private network", token: internal, remote: "172.18.0.5:41000", status: http.StatusOK},
+		{name: "from the internet through the proxy", token: internal, remote: "172.18.0.2:41000", forwarded: "203.0.113.9", status: http.StatusForbidden},
+		{name: "from the internet claiming a private address", token: internal, remote: "203.0.113.9:41000", forwarded: "127.0.0.1", status: http.StatusForbidden},
+		{name: "another token from the internet", token: regular, remote: "172.18.0.2:41000", forwarded: "203.0.113.9", status: http.StatusOK},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response := request("/api/user/self", test.token, test.remote, test.forwarded)
+			assert.Equal(t, test.status, response.Code, response.Body.String())
+			if test.status != http.StatusForbidden {
+				return
+			}
+			assert.Contains(t, response.Body.String(), `"code":"ACCESS_TOKEN_INTERNAL_ONLY"`)
+			var audit model.AuditLog
+			require.NoError(t, model.LOG_DB.Where("category = ?", model.AuditCategoryAccessToken).Order("id desc").First(&audit).Error)
+			assert.Equal(t, model.AccessTokenFingerprint(test.token), audit.TokenRef)
+			require.NotNil(t, audit.Other.Op)
+			params, err := common.Marshal(audit.Other.Op.Params)
+			require.NoError(t, err)
+			assert.Contains(t, string(params), `"failure_reason":"internal_only"`)
+		})
+	}
+
+	response := request("/api/pricing", internal, "172.18.0.2:41000", "203.0.113.9")
+	assert.Equal(t, http.StatusOK, response.Code)
+	assert.JSONEq(t, `{"id":0}`, response.Body.String(), "optional authentication treats the token as absent")
+}
+
 func TestAccessTokenIdentityAndSingleLookup(t *testing.T) {
 	setupDashboardAuthMiddlewareTest(t)
 	gin.SetMode(gin.TestMode)
