@@ -16,11 +16,21 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useQuery } from '@tanstack/react-query'
 import { Plus, Trash2 } from 'lucide-react'
+import { useState } from 'react'
 import { useFieldArray, type UseFormReturn } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
+import { PasswordInput } from '@/components/password-input'
+import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible'
 import {
   FormControl,
   FormDescription,
@@ -30,17 +40,22 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 
+import { getPriceSyncCredentials } from '../api'
 import {
   SettingsFormGrid,
   SettingsSwitchContent,
   SettingsSwitchItem,
 } from '../components/settings-form-layout'
 import { DraftNumberInput } from './draft-number-input'
-import type {
-  PriceSyncSettings,
-  PriceSyncUpstream,
+import {
+  PRICE_SYNC_CREDENTIALS_KEY,
+  upstreamStateText,
+  type PriceSyncReport,
+  type PriceSyncSettings,
+  type PriceSyncUpstream,
 } from './lib/upstream-price-sync'
 
 // A new upstream gets an id that stays: its token and its synced channels
@@ -62,6 +77,9 @@ function newUpstream(): PriceSyncUpstream {
 
 type UpstreamPriceSyncUpstreamsProps = {
   form: UseFormReturn<PriceSyncSettings>
+  report: PriceSyncReport | null
+  tokens: Record<string, string>
+  onTokenChange: (id: string, token: string) => void
 }
 
 export function UpstreamPriceSyncUpstreams(
@@ -69,181 +87,283 @@ export function UpstreamPriceSyncUpstreams(
 ) {
   const { t } = useTranslation()
   const rows = useFieldArray({ control: props.form.control, name: 'upstreams' })
+  const [removing, setRemoving] = useState<number | null>(null)
+  const credentials = useQuery({
+    queryKey: PRICE_SYNC_CREDENTIALS_KEY,
+    queryFn: getPriceSyncCredentials,
+  })
 
   return (
     <div className='flex flex-col gap-3'>
       {rows.fields.length === 0 && (
         <p className='text-muted-foreground text-sm'>
-          {t(
-            'No upstreams are listed. Synced channels are still read from their own API address, without a token.'
-          )}
+          {t('No upstreams are listed.')}
         </p>
       )}
-      {rows.fields.map((row, index) => (
-        <fieldset
-          key={row.id}
-          className='flex flex-col gap-4 rounded-md border p-4'
-        >
-          <legend className='px-1 text-sm font-medium'>
-            {props.form.watch(`upstreams.${index}.name`) || t('New upstream')}
-            <span className='text-muted-foreground ml-2 font-normal'>
-              {props.form.watch(`upstreams.${index}.id`)}
-            </span>
-          </legend>
-          <SettingsFormGrid>
-            <FormField
-              control={props.form.control}
-              name={`upstreams.${index}.name`}
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>{t('Name')}</FormLabel>
-                  <FormControl>
-                    <Input {...field} />
-                  </FormControl>
-                  <FormDescription>
-                    {t('Shown in reports and in the names of new channels.')}
-                  </FormDescription>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
-            <FormField
-              control={props.form.control}
-              name={`upstreams.${index}.base_url`}
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>{t('Address')}</FormLabel>
-                  <FormControl>
-                    <Input {...field} placeholder='https://upstream.example' />
-                  </FormControl>
-                  <FormDescription>
-                    {t(
-                      'The same as the API address of its synced channels, so they are matched to it.'
+      <ul className='flex flex-col gap-2'>
+        {rows.fields.map((row, index) => {
+          const upstream = props.form.watch(`upstreams.${index}`)
+          const secret = credentials.data?.upstream_tokens[upstream.id]
+          const tokenMatches = Boolean(
+            secret && secret.base_url === upstream.base_url
+          )
+          const latest = props.report?.upstreams.find(
+            (item) => item.id === upstream.id && item.url === upstream.base_url
+          )
+          let tokenLabel = t('Read as public data')
+          if (secret) {
+            tokenLabel = tokenMatches
+              ? t('Read with your account')
+              : t('Token not used')
+          }
+          return (
+            <li key={row.id}>
+              <Collapsible
+                defaultOpen={!upstream.name}
+                className='rounded-md border'
+              >
+                <div className='flex flex-wrap items-center gap-2 p-3'>
+                  <div className='min-w-0 flex-1'>
+                    <p className='font-medium'>
+                      {upstream.name || t('New upstream')}
+                    </p>
+                    {upstream.base_url && (
+                      <p className='text-muted-foreground text-sm break-all'>
+                        {upstream.base_url}
+                      </p>
                     )}
-                  </FormDescription>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
-            <FormField
-              control={props.form.control}
-              name={`upstreams.${index}.group_prefix`}
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>{t('Group prefix')}</FormLabel>
-                  <FormControl>
-                    <Input {...field} />
-                  </FormControl>
-                  <FormDescription>
-                    {t(
-                      'Starts the names of the groups created for this upstream. Set one when two upstreams have groups of the same name.'
-                    )}
-                  </FormDescription>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
-            <FormField
-              control={props.form.control}
-              name={`upstreams.${index}.excluded_groups`}
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>{t('Groups not to resell')}</FormLabel>
-                  <FormControl>
-                    <Input {...field} />
-                  </FormControl>
-                  <FormDescription>
-                    {t(
-                      'Upstream group names, separated by commas. No channel is created for them.'
-                    )}
-                  </FormDescription>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
-            <FormField
-              control={props.form.control}
-              name={`upstreams.${index}.user_id`}
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>{t('Upstream user ID')}</FormLabel>
-                  <FormControl>
-                    <DraftNumberInput
-                      value={field.value}
-                      onValueChange={field.onChange}
-                      onBlur={field.onBlur}
-                      min={0}
+                  </div>
+                  <StatusBadge
+                    variant={upstream.enabled ? 'success' : 'neutral'}
+                    label={upstream.enabled ? t('Enabled') : t('Disabled')}
+                  />
+                  <StatusBadge
+                    variant={tokenMatches ? 'info' : 'neutral'}
+                    label={tokenLabel}
+                  />
+                  {upstream.enabled && latest && (
+                    <StatusBadge
+                      variant={latest.ok ? 'success' : 'danger'}
+                      label={upstreamStateText(t, latest)}
                     />
-                  </FormControl>
-                  <FormDescription>
-                    {t(
-                      'Only for instances whose access tokens need the user ID sent along; 0 sends none.'
-                    )}
-                  </FormDescription>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
-            <FormField
-              control={props.form.control}
-              name={`upstreams.${index}.enabled`}
-              render={({ field }) => (
-                <SettingsSwitchItem>
-                  <SettingsSwitchContent>
-                    <FormLabel>{t('Sync this upstream')}</FormLabel>
-                    <FormDescription>
-                      {t(
-                        'Off, its groups take no part in the sync and its channels stay as they are.'
+                  )}
+                  <CollapsibleTrigger
+                    render={
+                      <Button type='button' variant='outline' size='sm' />
+                    }
+                  >
+                    {t('Edit')}
+                  </CollapsibleTrigger>
+                </div>
+                <CollapsibleContent className='flex flex-col gap-4 border-t p-4'>
+                  <SettingsFormGrid>
+                    <div className='flex flex-col gap-2'>
+                      <Label htmlFor={`price-sync-token-${upstream.id}`}>
+                        {t('Access token of {{name}}', {
+                          name: upstream.name || t('New upstream'),
+                        })}
+                      </Label>
+                      <PasswordInput
+                        id={`price-sync-token-${upstream.id}`}
+                        autoComplete='new-password'
+                        value={props.tokens[upstream.id] ?? ''}
+                        disabled={!credentials.data?.available}
+                        placeholder={
+                          tokenMatches && secret
+                            ? t('Set: {{hint}}', { hint: secret.hint })
+                            : t('Not set')
+                        }
+                        onChange={(event) =>
+                          props.onTokenChange(upstream.id, event.target.value)
+                        }
+                      />
+                      {secret && !tokenMatches && (
+                        <p className='text-destructive text-sm'>
+                          {t('Paused: token entered for another address')}
+                        </p>
                       )}
-                    </FormDescription>
-                  </SettingsSwitchContent>
-                  <FormControl>
-                    <Switch
-                      checked={field.value}
-                      onCheckedChange={field.onChange}
-                    />
-                  </FormControl>
-                </SettingsSwitchItem>
-              )}
-            />
-            <FormField
-              control={props.form.control}
-              name={`upstreams.${index}.auto_create`}
-              render={({ field }) => (
-                <SettingsSwitchItem>
-                  <SettingsSwitchContent>
-                    <FormLabel>
-                      {t('Resell new groups automatically')}
-                    </FormLabel>
-                    <FormDescription>
-                      {t(
-                        'For each upstream group your account can use and the service can price, it creates a relay key upstream and a channel here, and opens the channel once its prices and ratio are set. Needs the access token.'
+                    </div>
+                    <FormField
+                      control={props.form.control}
+                      name={`upstreams.${index}.name`}
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>{t('Name')}</FormLabel>
+                          <FormControl>
+                            <Input {...field} />
+                          </FormControl>
+                          <FormDescription>
+                            {t(
+                              'Shown in reports and in the names of new channels.'
+                            )}
+                          </FormDescription>
+                          <FormMessage />
+                        </FormItem>
                       )}
-                    </FormDescription>
-                  </SettingsSwitchContent>
-                  <FormControl>
-                    <Switch
-                      checked={field.value}
-                      onCheckedChange={field.onChange}
                     />
-                  </FormControl>
-                </SettingsSwitchItem>
-              )}
-            />
-          </SettingsFormGrid>
-          <div>
-            <Button
-              type='button'
-              variant='outline'
-              size='sm'
-              onClick={() => rows.remove(index)}
-            >
-              <Trash2 aria-hidden='true' />
-              {t('Remove upstream')}
-            </Button>
-          </div>
-        </fieldset>
-      ))}
+                    <FormField
+                      control={props.form.control}
+                      name={`upstreams.${index}.base_url`}
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>{t('Address')}</FormLabel>
+                          <FormControl>
+                            <Input
+                              {...field}
+                              placeholder='https://upstream.example'
+                            />
+                          </FormControl>
+                          <FormDescription>
+                            {t(
+                              'The same as the API address of its synced channels, so they are matched to it.'
+                            )}
+                          </FormDescription>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={props.form.control}
+                      name={`upstreams.${index}.group_prefix`}
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>{t('Group prefix')}</FormLabel>
+                          <FormControl>
+                            <Input {...field} />
+                          </FormControl>
+                          <FormDescription>
+                            {t(
+                              'Starts the names of the groups created for this upstream. Set one when two upstreams have groups of the same name.'
+                            )}
+                          </FormDescription>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={props.form.control}
+                      name={`upstreams.${index}.excluded_groups`}
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>{t('Groups not to resell')}</FormLabel>
+                          <FormControl>
+                            <Input {...field} />
+                          </FormControl>
+                          <FormDescription>
+                            {t(
+                              'Upstream group names, separated by commas. No channel is created for them.'
+                            )}
+                          </FormDescription>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={props.form.control}
+                      name={`upstreams.${index}.user_id`}
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>{t('Upstream user ID')}</FormLabel>
+                          <FormControl>
+                            <DraftNumberInput
+                              value={field.value}
+                              onValueChange={field.onChange}
+                              onBlur={field.onBlur}
+                              min={0}
+                            />
+                          </FormControl>
+                          <FormDescription>
+                            {t(
+                              'Only for instances whose access tokens need the user ID sent along; 0 sends none.'
+                            )}
+                          </FormDescription>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={props.form.control}
+                      name={`upstreams.${index}.enabled`}
+                      render={({ field }) => (
+                        <SettingsSwitchItem>
+                          <SettingsSwitchContent>
+                            <FormLabel>{t('Sync this upstream')}</FormLabel>
+                            <FormDescription>
+                              {t(
+                                'Off, its groups take no part in the sync and its channels stay as they are.'
+                              )}
+                            </FormDescription>
+                          </SettingsSwitchContent>
+                          <FormControl>
+                            <Switch
+                              checked={field.value}
+                              onCheckedChange={field.onChange}
+                            />
+                          </FormControl>
+                        </SettingsSwitchItem>
+                      )}
+                    />
+                    <FormField
+                      control={props.form.control}
+                      name={`upstreams.${index}.auto_create`}
+                      render={({ field }) => (
+                        <SettingsSwitchItem>
+                          <SettingsSwitchContent>
+                            <FormLabel>
+                              {t('Resell new groups automatically')}
+                            </FormLabel>
+                            <FormDescription>
+                              {t(
+                                'For each upstream group your account can use and the service can price, it creates a relay key upstream and a channel here, and opens the channel once its prices and ratio are set. Needs the access token.'
+                              )}
+                            </FormDescription>
+                          </SettingsSwitchContent>
+                          <FormControl>
+                            <Switch
+                              checked={field.value}
+                              onCheckedChange={field.onChange}
+                            />
+                          </FormControl>
+                        </SettingsSwitchItem>
+                      )}
+                    />
+                  </SettingsFormGrid>
+                  <div>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      onClick={() => setRemoving(index)}
+                    >
+                      <Trash2 aria-hidden='true' />
+                      {t('Remove upstream')}
+                    </Button>
+                  </div>
+                </CollapsibleContent>
+              </Collapsible>
+            </li>
+          )
+        })}
+      </ul>
+      <ConfirmDialog
+        open={removing !== null}
+        onOpenChange={(open) => {
+          if (!open) setRemoving(null)
+        }}
+        destructive
+        title={t('Remove upstream')}
+        desc={t(
+          'This removes its sync bindings and saved token. Its existing channels remain available.'
+        )}
+        confirmText={t('Remove upstream')}
+        handleConfirm={() => {
+          if (removing === null) return
+          const id = props.form.getValues(`upstreams.${removing}.id`)
+          props.onTokenChange(id, '')
+          rows.remove(removing)
+          setRemoving(null)
+        }}
+      />
       <div>
         <Button
           type='button'

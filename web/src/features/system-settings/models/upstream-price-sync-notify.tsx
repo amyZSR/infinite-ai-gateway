@@ -16,140 +16,144 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { UseFormReturn } from 'react-hook-form'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 
-import { Checkbox } from '@/components/ui/checkbox'
-import {
-  FormControl,
-  FormDescription,
-  FormField,
-  FormItem,
-  FormLabel,
-  FormMessage,
-} from '@/components/ui/form'
+import { ConfirmDialog } from '@/components/confirm-dialog'
+import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Switch } from '@/components/ui/switch'
+import { formatTimestampToDate } from '@/lib/format'
+import { handleServerError } from '@/lib/handle-server-error'
 
+import { getPriceSyncCredentials, updatePriceSyncCredentials } from '../api'
+import type { usePriceSyncCommand } from '../hooks/use-price-sync-command'
 import {
-  SettingsFormGrid,
-  SettingsSwitchContent,
-  SettingsSwitchItem,
-} from '../components/settings-form-layout'
-import {
-  PRICE_SYNC_NOTIFY_TYPES,
-  type PriceSyncNotifyType,
-  type PriceSyncSettings,
+  PRICE_SYNC_CREDENTIALS_KEY,
+  priceSyncCommandResultText,
+  splitList,
+  type PriceSyncReport,
 } from './lib/upstream-price-sync'
-import { PriceSyncNumberField } from './upstream-price-sync-number-field'
 
 type UpstreamPriceSyncNotifyProps = {
-  form: UseFormReturn<PriceSyncSettings>
+  report: PriceSyncReport | null
+  commands: ReturnType<typeof usePriceSyncCommand>
 }
 
 export function UpstreamPriceSyncNotify(props: UpstreamPriceSyncNotifyProps) {
   const { t } = useTranslation()
-  const typeLabels: Record<PriceSyncNotifyType, string> = {
-    prices: t('Group ratio and price changes'),
-    models: t('Models added and removed'),
-    channels: t('Channels created, enabled and disabled'),
-    relay_keys: t('Relay keys created'),
-    locks: t('Locks turned on and off'),
-    alerts: t('Alerts and their recovery'),
+  const queryClient = useQueryClient()
+  const [recipients, setRecipients] = useState('')
+  const [clearing, setClearing] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const credentials = useQuery({
+    queryKey: PRICE_SYNC_CREDENTIALS_KEY,
+    queryFn: getPriceSyncCredentials,
+  })
+  const saved = credentials.data?.recipients ?? []
+  const addresses = splitList(recipients)
+  const unavailable = !credentials.data?.available
+  const sendStatus = props.report?.notify
+  const last = props.commands.lastCommand
+  const test = last?.action === 'test_notify' ? last : null
+
+  const save = async (addresses: string[]) => {
+    setSaving(true)
+    try {
+      const status = await updatePriceSyncCredentials({ recipients: addresses })
+      queryClient.setQueryData(PRICE_SYNC_CREDENTIALS_KEY, status)
+      setRecipients('')
+      setClearing(false)
+      toast.success(t('Saved for the price sync service'))
+    } catch (error) {
+      handleServerError(error, t('Failed to save'))
+    } finally {
+      setSaving(false)
+    }
   }
 
   return (
     <div className='flex flex-col gap-3'>
-      <SettingsFormGrid>
-        <FormField
-          control={props.form.control}
-          name='notify.enabled'
-          render={({ field }) => (
-            <SettingsSwitchItem>
-              <SettingsSwitchContent>
-                <FormLabel>{t('Send email notices')}</FormLabel>
-                <FormDescription>
-                  {t(
-                    'The service mails what it changed and every alert, through Resend with its own sending key (set in Credentials of the service, after saving). The same alert is mailed once, and again when it is over. Without email, alerts go through the healthchecks.io check.'
-                  )}
-                </FormDescription>
-              </SettingsSwitchContent>
-              <FormControl>
-                <Switch
-                  checked={field.value}
-                  onCheckedChange={field.onChange}
-                />
-              </FormControl>
-            </SettingsSwitchItem>
+      <div className='flex flex-col gap-1.5'>
+        <Label htmlFor='price-sync-recipients'>{t('Recipients')}</Label>
+        <p className='text-muted-foreground text-sm'>
+          {t('Uses the system email settings. Separate addresses with commas.')}
+        </p>
+        {saved.length > 0 && <p className='text-sm'>{saved.join(', ')}</p>}
+        <div className='flex flex-wrap items-center gap-2'>
+          <Input
+            id='price-sync-recipients'
+            className='w-full max-w-sm'
+            value={recipients}
+            onChange={(event) => setRecipients(event.target.value)}
+            disabled={saving || unavailable}
+            placeholder='ops@example.com, billing@example.com'
+          />
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            disabled={saving || unavailable || addresses.length === 0}
+            onClick={() => void save(addresses)}
+          >
+            {t('Replace recipients')}
+          </Button>
+          {saved.length > 0 && (
+            <Button
+              type='button'
+              variant='ghost'
+              size='sm'
+              disabled={saving}
+              onClick={() => setClearing(true)}
+            >
+              {t('Clear')}
+            </Button>
           )}
-        />
-        <FormField
-          control={props.form.control}
-          name='notify.types'
-          render={({ field }) => (
-            <FormItem>
-              <FormLabel>{t('Notices to send')}</FormLabel>
-              <div className='flex flex-col gap-2'>
-                {PRICE_SYNC_NOTIFY_TYPES.map((kind) => {
-                  const id = `price-sync-notify-${kind}`
-                  return (
-                    <div key={kind} className='flex items-center gap-2'>
-                      <Checkbox
-                        id={id}
-                        checked={field.value.includes(kind)}
-                        onCheckedChange={(checked) =>
-                          field.onChange(
-                            checked
-                              ? PRICE_SYNC_NOTIFY_TYPES.filter(
-                                  (item) =>
-                                    item === kind || field.value.includes(item)
-                                )
-                              : field.value.filter((item) => item !== kind)
-                          )
-                        }
-                      />
-                      <Label htmlFor={id} className='font-normal'>
-                        {typeLabels[kind]}
-                      </Label>
-                    </div>
-                  )
-                })}
-              </div>
-              <FormMessage />
-            </FormItem>
-          )}
-        />
-        <PriceSyncNumberField
-          form={props.form}
-          name='notify.digest_minutes'
-          label={t('Gather changes for (minutes)')}
-          description={t(
-            'Changes are mailed together at most this often; 0 mails them after each check. Alerts are mailed right away.'
-          )}
-        />
-        <FormField
-          control={props.form.control}
-          name='notify.from'
-          render={({ field }) => (
-            <FormItem>
-              <FormLabel>{t('Sender')}</FormLabel>
-              <FormControl>
-                <Input
-                  {...field}
-                  placeholder='Price sync <noreply@example.com>'
-                />
-              </FormControl>
-              <FormDescription>
-                {t(
-                  'Empty uses the Resend sender of the console’s email settings. The address must be on a domain verified in Resend.'
-                )}
-              </FormDescription>
-              <FormMessage />
-            </FormItem>
-          )}
-        />
-      </SettingsFormGrid>
+        </div>
+      </div>
+      <div>
+        <Button
+          type='button'
+          variant='outline'
+          size='sm'
+          disabled={
+            props.commands.busy || saving || unavailable || saved.length === 0
+          }
+          onClick={() => props.commands.send.mutate({ action: 'test_notify' })}
+        >
+          {t('Send a test email')}
+        </Button>
+      </div>
+      {sendStatus && sendStatus.last_sent_at > 0 && (
+        <p className='text-muted-foreground text-sm'>
+          {t('Last sent: {{time}}', {
+            time: formatTimestampToDate(sendStatus.last_sent_at),
+          })}
+        </p>
+      )}
+      {sendStatus?.last_error && (
+        <p className='text-destructive text-sm'>{sendStatus.last_error}</p>
+      )}
+      {test && !props.commands.waiting && (
+        <p className='text-muted-foreground text-sm'>
+          {t('Last request ({{time}}): {{result}}', {
+            time: formatTimestampToDate(test.done_at),
+            result: priceSyncCommandResultText(t, test),
+          })}
+        </p>
+      )}
+      <ConfirmDialog
+        open={clearing}
+        onOpenChange={setClearing}
+        destructive
+        title={t('Remove all recipients?')}
+        desc={t('No notification emails are sent without recipients.')}
+        confirmText={t('Clear')}
+        isLoading={saving}
+        handleConfirm={() => save([])}
+      />
     </div>
   )
 }

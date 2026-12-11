@@ -233,6 +233,8 @@ func SetApiRouter(router *gin.Engine) {
 			// Credentials of the deploy kit's price sync service (brand).
 			optionRoute.GET("/price_sync/credentials", controller.GetUpstreamPriceSyncCredentials)
 			optionRoute.PUT("/price_sync/credentials", middleware.CriticalRateLimit(), controller.UpdateUpstreamPriceSyncCredentials)
+			optionRoute.PUT("/price_sync/upstreams", middleware.CriticalRateLimit(), controller.UpdateUpstreamPriceSyncUpstreams)
+			optionRoute.POST("/price_sync/send_email", middleware.CriticalRateLimit(), controller.SendUpstreamPriceSyncEmail)
 			optionRoute.POST("/price_sync/token", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("access-token"), controller.GenerateUpstreamPriceSyncToken)
 			optionRoute.POST("/waffo-pancake/pair", controller.CreateWaffoPancakePair)
 			optionRoute.POST("/waffo-pancake/save", controller.SaveWaffoPancake)

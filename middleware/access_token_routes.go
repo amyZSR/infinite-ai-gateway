@@ -161,6 +161,8 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/option/waffo-pancake/catalog":                      accessTokenScopeRule("option:read"),
 	"GET /api/option/price_sync/credentials":                     accessTokenSessionRule,
 	"PUT /api/option/price_sync/credentials":                     accessTokenSessionRule,
+	"PUT /api/option/price_sync/upstreams":                       accessTokenSessionRule,
+	"POST /api/option/price_sync/send_email":                     accessTokenScopeRule("option:write"),
 	"POST /api/option/price_sync/token":                          accessTokenSessionRule,
 	"POST /api/option/waffo-pancake/pair":                        accessTokenScopeRule("option:write"),
 	"POST /api/option/waffo-pancake/save":                        accessTokenScopeRule("option:write"),

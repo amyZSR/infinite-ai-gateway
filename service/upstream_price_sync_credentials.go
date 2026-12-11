@@ -19,7 +19,7 @@ import (
 
 // The price sync service of the deploy kit gets its credentials from new-api
 // in a file: its access token here, the access tokens of the upstreams it
-// resells, the key it sends email with and the recipients. new-api writes the
+// resells, and the notification recipients. new-api writes the
 // file into PRICE_SYNC_CREDENTIALS_DIR, a directory of its own shared
 // read-only with the service's container, owned by PRICE_SYNC_CREDENTIALS_UID
 // when set. No API response carries them: the console sends them in and shows
@@ -87,7 +87,8 @@ type PriceSyncCredentials struct {
 	TokenCreatedAt int64                                  `json:"token_created_at,omitempty"`
 	TokenExpiresAt int64                                  `json:"token_expires_at,omitempty"`
 	UpstreamTokens map[string]PriceSyncUpstreamCredential `json:"upstream_tokens,omitempty"`
-	ResendKey      string                                 `json:"resend_key,omitempty"`
+	ResendKey      string                                 `json:"resend_key,omitempty"` // retained for older workers during rollback
+	MailEnabled    *bool                                  `json:"mail_notifications_enabled,omitempty"`
 	Recipients     []string                               `json:"recipients,omitempty"`
 	UpdatedAt      int64                                  `json:"updated_at"`
 }
@@ -98,7 +99,6 @@ type PriceSyncCredentialsStatus struct {
 	Token          *PriceSyncTokenState                   `json:"token"`
 	TokenScopes    []string                               `json:"token_scopes"`
 	UpstreamTokens map[string]PriceSyncUpstreamTokenState `json:"upstream_tokens"`
-	ResendKey      string                                 `json:"resend_key"`
 	Recipients     []string                               `json:"recipients"`
 }
 
@@ -122,7 +122,6 @@ type PriceSyncUpstreamTokenState struct {
 // one, a missing one stays.
 type PriceSyncCredentialsUpdate struct {
 	UpstreamTokens map[string]string `json:"upstream_tokens"`
-	ResendKey      *string           `json:"resend_key"`
 	Recipients     *[]string         `json:"recipients"`
 }
 
@@ -291,7 +290,6 @@ func priceSyncStatus(credentials PriceSyncCredentials) PriceSyncCredentialsStatu
 		Available:      true,
 		TokenScopes:    slices.Clone(PriceSyncTokenScopes),
 		UpstreamTokens: make(map[string]PriceSyncUpstreamTokenState, len(credentials.UpstreamTokens)),
-		ResendKey:      secretHint(credentials.ResendKey),
 		Recipients:     make([]string, 0, len(credentials.Recipients)),
 	}
 	for id, upstream := range credentials.UpstreamTokens {
@@ -333,9 +331,6 @@ func ValidatePriceSyncCredentialsUpdate(update PriceSyncCredentialsUpdate) error
 		if !operation_setting.ValidUpstreamPriceSyncID(id) || (token != "" && !validPriceSyncSecret(token)) {
 			return errPriceSyncSecretInvalid
 		}
-	}
-	if update.ResendKey != nil && *update.ResendKey != "" && !validPriceSyncSecret(*update.ResendKey) {
-		return errPriceSyncSecretInvalid
 	}
 	if update.Recipients != nil {
 		if len(*update.Recipients) > priceSyncMaxRecipients {
@@ -394,13 +389,6 @@ func UpdatePriceSyncCredentials(update PriceSyncCredentialsUpdate) (PriceSyncCre
 	if len(cleared) > 0 {
 		changes["upstream_tokens_cleared"] = cleared
 	}
-	if update.ResendKey != nil {
-		credentials.ResendKey = *update.ResendKey
-		changes["resend_key"] = "set"
-		if *update.ResendKey == "" {
-			changes["resend_key"] = "cleared"
-		}
-	}
 	if update.Recipients != nil {
 		recipients := make([]string, 0, len(*update.Recipients))
 		for _, recipient := range *update.Recipients {
@@ -409,12 +397,31 @@ func UpdatePriceSyncCredentials(update PriceSyncCredentialsUpdate) (PriceSyncCre
 			}
 		}
 		credentials.Recipients = recipients
+		enabled := len(recipients) > 0
+		credentials.MailEnabled = &enabled
 		changes["recipients"] = len(recipients)
 	}
 	if err := writePriceSyncCredentials(dir, credentials); err != nil {
 		return PriceSyncCredentialsStatus{}, nil, err
 	}
 	return priceSyncStatus(credentials), changes, nil
+}
+
+// PriceSyncMailRecipients authorizes delivery only with the current service
+// token. The caller cannot choose recipients in the send request.
+func PriceSyncMailRecipients(tokenID int) ([]string, bool, error) {
+	dir := PriceSyncCredentialsDir()
+	if dir == "" || tokenID <= 0 {
+		return nil, false, nil
+	}
+	credentials, err := readPriceSyncCredentials(dir)
+	if err != nil {
+		return nil, false, err
+	}
+	if credentials.TokenID != tokenID {
+		return nil, false, nil
+	}
+	return credentials.Recipients, true, nil
 }
 
 // PriceSyncTokenChange describes a new service token and the one it

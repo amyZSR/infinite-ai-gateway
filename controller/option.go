@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
@@ -86,7 +87,7 @@ func GetOptions(c *gin.Context) {
 	optionValues := make(map[string]string)
 	common.OptionMapRWMutex.Lock()
 	for k, v := range common.OptionMap {
-		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" {
+		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" || k == operation_setting.UpstreamPriceSyncConfigRevisionKey {
 			continue
 		}
 		value := common.Interface2String(v)
@@ -109,6 +110,8 @@ func GetOptions(c *gin.Context) {
 	}
 	options = append(options, &model.Option{
 		Key: "ResendKeyConfigured", Value: strconv.FormatBool(strings.TrimSpace(common.OptionMap["ResendApiKey"]) != ""),
+	}, &model.Option{
+		Key: operation_setting.UpstreamPriceSyncConfigRevisionKey, Value: operation_setting.UpstreamPriceSyncConfigRevision(),
 	})
 	common.OptionMapRWMutex.Unlock()
 	// Display the same effective expressions used by pricing and settlement,
@@ -422,6 +425,10 @@ func UpdateOption(c *gin.Context) {
 		recordPasskeyDomainAudit(c, change, false, nil)
 		common.ApiSuccess(c, change)
 		return
+	}
+	if operation_setting.IsUpstreamPriceSyncConfigOption(option.Key) && !middleware.PriceSyncWriteLocked(c) {
+		operation_setting.UpstreamPriceSyncConfigWrites.Lock()
+		defer operation_setting.UpstreamPriceSyncConfigWrites.Unlock()
 	}
 	err = model.UpdateOption(option.Key, option.Value.(string))
 	if err != nil {

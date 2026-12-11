@@ -616,6 +616,7 @@ func TestPriceSyncTokenMakesOnlyTheServiceChanges(t *testing.T) {
 	common.OptionMapRWMutex.Lock()
 	previous := common.OptionMap
 	common.OptionMap = map[string]string{
+		operation_setting.UpstreamPriceSyncEnabledOptionKey:   "true",
 		operation_setting.UpstreamPriceSyncUpstreamsOptionKey: `[{"id":"main","name":"Main","base_url":"https://upstream.example","enabled":true}]`,
 		operation_setting.UpstreamPriceSyncChannelsOptionKey:  `[{"channel_id":7,"upstream_id":"main","upstream_group":"vip","markup":0,"max_ratio":0,"auto_apply":true}]`,
 	}
@@ -662,6 +663,9 @@ func TestPriceSyncTokenMakesOnlyTheServiceChanges(t *testing.T) {
 			req.RemoteAddr = "172.18.0.5:41000"
 			req.Header.Set("Authorization", "Bearer "+internal)
 			req.Header.Set("Content-Type", "application/json")
+			common.OptionMapRWMutex.RLock()
+			req.Header.Set(operation_setting.UpstreamPriceSyncConfigRevisionHeader, operation_setting.UpstreamPriceSyncConfigRevision())
+			common.OptionMapRWMutex.RUnlock()
 			response := httptest.NewRecorder()
 			router.ServeHTTP(response, req)
 			assert.Equal(t, test.status, response.Code, response.Body.String())

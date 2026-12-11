@@ -198,6 +198,8 @@ func InitOptionMap() {
 // LoadOptionsFromDatabase applies every stored option. A failed read keeps
 // the options in memory as they are.
 func LoadOptionsFromDatabase() error {
+	operation_setting.UpstreamPriceSyncConfigWrites.Lock()
+	defer operation_setting.UpstreamPriceSyncConfigWrites.Unlock()
 	requestPolicyOptionMutex.Lock()
 	defer requestPolicyOptionMutex.Unlock()
 	passkeyOptionMutex.Lock()

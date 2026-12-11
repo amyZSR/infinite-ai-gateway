@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 )
@@ -42,6 +43,71 @@ var priceSyncWritableOptions = []string{
 // priceSyncChannelFields are the fields of the channels the service creates.
 var priceSyncChannelFields = []string{"type", "name", "key", "base_url", "group", "models", "priority", "weight", "status", "auto_ban", "remark", "test_model"}
 
+const priceSyncWriteLockKey = "price_sync_write_locked"
+
+func PriceSyncWriteLocked(c *gin.Context) bool {
+	return c.GetBool(priceSyncWriteLockKey)
+}
+
+func priceSyncWriteUsesConfig(c *gin.Context) bool {
+	switch c.Request.Method + " " + c.FullPath() {
+	case "POST /api/option/price_sync/send_email":
+		return false
+	case "PUT /api/option/":
+		var body struct {
+			Key string `json:"key"`
+		}
+		return common.UnmarshalBodyReusable(c, &body) != nil || body.Key != operation_setting.UpstreamPriceSyncReportOptionKey
+	default:
+		return c.Request.Method != http.MethodGet
+	}
+}
+
+func lockPriceSyncWrite(c *gin.Context) (func(), bool) {
+	operation_setting.UpstreamPriceSyncConfigWrites.Lock()
+	release := operation_setting.UpstreamPriceSyncConfigWrites.Unlock
+	common.OptionMapRWMutex.RLock()
+	current := operation_setting.UpstreamPriceSyncConfigRevision()
+	enabled := common.OptionMap[operation_setting.UpstreamPriceSyncEnabledOptionKey] == "true"
+	common.OptionMapRWMutex.RUnlock()
+	if c.GetHeader(operation_setting.UpstreamPriceSyncConfigRevisionHeader) != current {
+		release()
+		abortWithWebMessage(c, http.StatusConflict, "PRICE_SYNC_SETTINGS_CHANGED", common.NewMessage("The upstream list has changed. Refresh and try again."))
+		return nil, false
+	}
+	// The route grant was first read before taking the lock.
+	if !enabled || !priceSyncTokenMayCall(c) {
+		release()
+		abortWithWebMessage(c, http.StatusForbidden, "ACCESS_TOKEN_INTERNAL_ONLY", common.NewMessage("This access token cannot make this change"))
+		return nil, false
+	}
+	c.Set(priceSyncWriteLockKey, true)
+	return release, true
+}
+
+func priceSyncChannelWritable(id int) bool {
+	for _, config := range operation_setting.UpstreamPriceSyncChannels() {
+		if config.ChannelID != id {
+			continue
+		}
+		upstreams := operation_setting.UpstreamPriceSyncUpstreams()
+		if config.UpstreamID != "" {
+			return slices.ContainsFunc(upstreams, func(upstream operation_setting.UpstreamPriceSyncUpstream) bool {
+				return upstream.ID == config.UpstreamID && upstream.Enabled
+			})
+		}
+		channel, err := model.GetChannelById(id, false)
+		if err != nil {
+			return false
+		}
+		address := strings.TrimRight(strings.TrimSpace(channel.GetBaseURL()), "/")
+		return !slices.ContainsFunc(upstreams, func(upstream operation_setting.UpstreamPriceSyncUpstream) bool {
+			return upstream.BaseURL == address && !upstream.Enabled
+		})
+	}
+	return false
+}
+
 // priceSyncTokenMayCall narrows an internal-only token, the price sync
 // service's, to the changes the service makes. Its scopes cover every setting
 // and channel; with it the service may only set the group ratios, the usable
@@ -52,6 +118,8 @@ var priceSyncChannelFields = []string{"type", "name", "key", "base_url", "group"
 // scopes allow.
 func priceSyncTokenMayCall(c *gin.Context) bool {
 	switch c.Request.Method + " " + c.FullPath() {
+	case "POST /api/option/price_sync/send_email":
+		return true
 	case "PATCH /api/option/model_pricing", "POST /api/models/", "PUT /api/models/", "POST /api/vendors/":
 		return true
 	case "PUT /api/option/":
@@ -61,7 +129,7 @@ func priceSyncTokenMayCall(c *gin.Context) bool {
 		return common.UnmarshalBodyReusable(c, &body) == nil && slices.Contains(priceSyncWritableOptions, body.Key)
 	case "POST /api/channel/:id/status":
 		id, err := strconv.Atoi(c.Param("id"))
-		return err == nil && operation_setting.UpstreamPriceSyncChannelListed(id)
+		return err == nil && priceSyncChannelWritable(id)
 	case "PUT /api/channel/":
 		var body map[string]json.RawMessage
 		var id int
@@ -73,7 +141,7 @@ func priceSyncTokenMayCall(c *gin.Context) bool {
 				return false
 			}
 		}
-		return operation_setting.UpstreamPriceSyncChannelListed(id)
+		return priceSyncChannelWritable(id)
 	case "POST /api/channel/":
 		var body map[string]json.RawMessage
 		var mode string
@@ -92,7 +160,7 @@ func priceSyncTokenMayCall(c *gin.Context) bool {
 		}
 		return strings.HasPrefix(remark, "price-sync:") &&
 			slices.ContainsFunc(operation_setting.UpstreamPriceSyncUpstreams(), func(upstream operation_setting.UpstreamPriceSyncUpstream) bool {
-				return upstream.BaseURL == baseURL
+				return upstream.Enabled && upstream.BaseURL == baseURL
 			})
 	}
 	return c.Request.Method == http.MethodGet

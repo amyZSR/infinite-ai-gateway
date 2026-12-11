@@ -29,14 +29,17 @@ import { Form } from '@/components/ui/form'
 import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
-import { getSystemOptions } from '../api'
+import { getSystemOptions, updatePriceSyncUpstreams } from '../api'
 import { SettingsCard } from '../components/settings-card'
 import { SettingsForm } from '../components/settings-form-layout'
 import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
+import { usePriceSyncCommand } from '../hooks/use-price-sync-command'
 import { useUpdateOption } from '../hooks/use-update-option'
 import {
+  PRICE_SYNC_CREDENTIALS_KEY,
   PRICE_SYNC_KEYS,
+  packPriceSyncUpstreams,
   priceSyncSettingsFromOptions,
   priceSyncSettingsSchema,
   priceSyncUpdates,
@@ -62,6 +65,10 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
   const queryClient = useQueryClient()
   const updateOption = useUpdateOption()
   const [saving, setSaving] = useState(false)
+  const [upstreamTokens, setUpstreamTokens] = useState<Record<string, string>>(
+    {}
+  )
+  const commands = usePriceSyncCommand(props.report)
   const form = useForm<PriceSyncSettings>({
     resolver: zodResolver(priceSyncSettingsSchema),
     defaultValues: props.defaultValues,
@@ -87,7 +94,16 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
   const onSubmit = async (values: PriceSyncSettings) => {
     // Only what was edited here: settings stored meanwhile stay as stored.
     const updates = priceSyncUpdates(values, loaded.current)
-    if (updates.length === 0) {
+    const tokens = Object.fromEntries(
+      values.upstreams.flatMap((upstream) => {
+        const secret = upstreamTokens[upstream.id]?.trim()
+        return secret ? [[upstream.id, secret]] : []
+      })
+    )
+    const upstreamsChanged = updates.some(
+      (update) => update.key === PRICE_SYNC_KEYS.upstreams
+    )
+    if (updates.length === 0 && Object.keys(tokens).length === 0) {
       toast.info(t('No changes to save'))
       return
     }
@@ -95,6 +111,7 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
     let saved = false
     try {
       for (const update of updates) {
+        if (update.key === PRICE_SYNC_KEYS.upstreams) continue
         // The service adds the channels it creates to the list: an edit made
         // on the list as it was before would drop them. Checked right before
         // the list is written.
@@ -123,6 +140,15 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
         }
         await updateOption.mutateAsync(update)
       }
+      if (upstreamsChanged || Object.keys(tokens).length > 0) {
+        const status = await updatePriceSyncUpstreams(
+          packPriceSyncUpstreams(loaded.current.upstreams),
+          packPriceSyncUpstreams(values.upstreams),
+          tokens
+        )
+        queryClient.setQueryData(PRICE_SYNC_CREDENTIALS_KEY, status)
+        setUpstreamTokens({})
+      }
       saved = true
     } catch (error) {
       handleServerError(error, t('Failed to update setting'))
@@ -138,9 +164,6 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
 
   const submit = form.handleSubmit(onSubmit)
 
-  // The page is a column of cards. The credentials sit right under the
-  // upstreams, whose tokens they hold, between the two parts of the form:
-  // they are saved on their own, outside it.
   return (
     <SettingsSection title={t('Upstream Price Sync')}>
       <p className='text-muted-foreground text-sm'>
@@ -164,14 +187,15 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
         <SettingsForm onSubmit={submit} className='gap-y-4'>
           <UpstreamPriceSyncSwitches form={form} />
           <UpstreamPriceSyncRules form={form} />
-          <SettingsCard
-            title={t('Upstreams')}
-            description={t(
-              'New API instances whose groups are resold. Synced channels find their upstream by its address. With an access token (set below, after saving), the service reads the prices and group ratios your account really pays, and can create a channel for each group it can resell.'
-            )}
-            className='shadow-none'
-          >
-            <UpstreamPriceSyncUpstreams form={form} />
+          <SettingsCard title={t('Upstreams')} className='shadow-none'>
+            <UpstreamPriceSyncUpstreams
+              form={form}
+              report={props.report}
+              tokens={upstreamTokens}
+              onTokenChange={(id, token) =>
+                setUpstreamTokens((previous) => ({ ...previous, [id]: token }))
+              }
+            />
           </SettingsCard>
         </SettingsForm>
         <SettingsCard
@@ -181,9 +205,7 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
           )}
           className='shadow-none'
         >
-          <UpstreamPriceSyncCredentials
-            upstreams={props.defaultValues.upstreams}
-          />
+          <UpstreamPriceSyncCredentials />
         </SettingsCard>
         <SettingsForm onSubmit={submit} className='gap-y-4'>
           <SettingsCard
@@ -196,7 +218,10 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
             <UpstreamPriceSyncTemplate form={form} />
           </SettingsCard>
           <SettingsCard title={t('Email notices')} className='shadow-none'>
-            <UpstreamPriceSyncNotify form={form} />
+            <UpstreamPriceSyncNotify
+              report={props.report}
+              commands={commands}
+            />
           </SettingsCard>
           <SettingsCard
             title={t('Synced channels')}
@@ -212,6 +237,7 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
       <UpstreamPriceSyncReport
         report={props.report}
         enabled={props.defaultValues.enabled}
+        commands={commands}
       />
     </SettingsSection>
   )

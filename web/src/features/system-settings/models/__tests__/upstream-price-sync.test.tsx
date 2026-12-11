@@ -221,8 +221,7 @@ beforeEach(() => {
             token: null,
             token_scopes: ['option:read'],
             upstream_tokens: {},
-            resend_key: '',
-            recipients: [],
+            recipients: ['o***@example.com'],
           },
         },
       }
@@ -391,6 +390,7 @@ describe('Upstream price sync settings', () => {
     const request = vi.spyOn(api, 'put')
     const user = renderPriceSync()
 
+    await user.click(screen.getByRole('button', { name: /^Edit$/ }))
     await user.clear(screen.getByLabelText('Address'))
     await user.type(screen.getByLabelText('Address'), 'http://upstream.example')
     await user.click(screen.getByRole('button', { name: 'Save Changes' }))
@@ -401,19 +401,78 @@ describe('Upstream price sync settings', () => {
     expect(request).not.toHaveBeenCalled()
   })
 
-  it('refuses a sender that is not an email address', async () => {
-    const request = vi.spyOn(api, 'put')
+  it('saves the upstream token together with its configuration', async () => {
+    const request = vi.spyOn(api, 'put').mockResolvedValue({
+      data: {
+        success: true,
+        data: { available: true, upstream_tokens: {}, recipients: [] },
+      },
+    })
     const user = renderPriceSync()
-
-    await user.type(screen.getByLabelText('Sender'), 'Price Sync')
+    await user.click(screen.getByRole('button', { name: /^Edit$/ }))
+    await user.type(
+      await screen.findByLabelText('Access token of Main'),
+      'upstream-test-token'
+    )
     await user.click(screen.getByRole('button', { name: 'Save Changes' }))
-
-    expect(
-      await screen.findByText(
-        'The sender must be an email address, optionally with a name'
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        '/api/option/price_sync/upstreams',
+        expect.objectContaining({
+          upstreams: [
+            expect.objectContaining({
+              id: 'main',
+              base_url: 'https://upstream.example',
+            }),
+          ],
+          upstream_tokens: { main: 'upstream-test-token' },
+        })
       )
-    ).toBeInTheDocument()
-    expect(request).not.toHaveBeenCalled()
+    )
+  })
+
+  it('edits recipients and requests a test from the email card only', async () => {
+    const request = vi.spyOn(api, 'put').mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          available: true,
+          upstream_tokens: {},
+          recipients: ['a***@example.com', 'b***@example.com'],
+        },
+      },
+    })
+    const user = renderPriceSync()
+    const card = screen
+      .getByText('Email notices', { selector: '[data-slot=card-title]' })
+      .closest('[data-slot=card]') as HTMLElement
+    const email = within(card)
+    const field = await email.findByLabelText('Recipients')
+    await waitFor(() => expect(field).toBeEnabled())
+    await user.type(field, 'a@example.com, b@example.com')
+    expect(screen.getAllByLabelText('Recipients')).toHaveLength(1)
+    expect(screen.queryByLabelText('Sender')).not.toBeInTheDocument()
+    await user.click(email.getByRole('button', { name: 'Replace recipients' }))
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        '/api/option/price_sync/credentials',
+        {
+          recipients: ['a@example.com', 'b@example.com'],
+        }
+      )
+    )
+    const testEmail = email.getByRole('button', { name: 'Send a test email' })
+    await waitFor(() => expect(testEmail).toBeEnabled())
+    await user.click(testEmail)
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        '/api/option/',
+        expect.objectContaining({
+          key: 'upstream_price_sync.command',
+          value: expect.stringContaining('test_notify'),
+        })
+      )
+    )
   })
 
   it('saves a lower minimum margin before the markup it allows', async () => {
@@ -457,14 +516,13 @@ describe('Upstream price sync settings', () => {
 })
 
 describe('Upstream price sync layout', () => {
-  it('shows each part as a titled card, with the credentials right under the upstreams they belong to', () => {
+  it('shows one upstream sync interval and no threshold controls', () => {
     renderPriceSync()
 
     const titles = [
       'Switches',
       'Markup and margin',
-      'Safety pauses',
-      'Check intervals',
+      'Upstream sync interval',
       'Upstreams',
       'Credentials of the service',
       'New channels',
@@ -476,6 +534,10 @@ describe('Upstream price sync layout', () => {
     ].map((title) =>
       screen.getByText(title, { selector: '[data-slot=card-title]' })
     )
+    expect(screen.queryByText('Safety pauses')).not.toBeInTheDocument()
+    expect(
+      screen.queryByLabelText('Full check interval (seconds)')
+    ).not.toBeInTheDocument()
     for (const [index, title] of titles.slice(1).entries()) {
       expect(
         titles[index].compareDocumentPosition(title) &
@@ -520,38 +582,14 @@ describe('Upstream price sync report', () => {
     ).toBeInTheDocument()
   })
 
-  it('confirms the removals of a channel, by the id of that list', async () => {
-    const request = vi
-      .spyOn(api, 'put')
-      .mockResolvedValue({ data: { success: true } })
-    const user = renderPriceSync()
-
-    await user.click(screen.getByRole('button', { name: 'Confirm removals' }))
-    const dialog = await screen.findByRole('alertdialog')
-    await user.click(
-      within(dialog).getByRole('button', { name: 'Confirm removals' })
-    )
-
-    await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
-    expect(sentCommand(request)).toMatchObject({
-      action: 'confirm_removals',
-      removal_id: 'removal-1',
-    })
-  })
-
-  it('accepts the drop of a paused upstream, naming that upstream', async () => {
-    const request = vi
-      .spyOn(api, 'put')
-      .mockResolvedValue({ data: { success: true } })
-    const user = renderPriceSync()
-
-    await user.click(screen.getByRole('button', { name: 'Accept the change' }))
-
-    await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
-    expect(sentCommand(request)).toMatchObject({
-      action: 'accept_drop',
-      upstream_id: 'main',
-    })
+  it('does not offer threshold overrides for an older report', () => {
+    renderPriceSync()
+    expect(
+      screen.queryByRole('button', { name: 'Confirm removals' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Accept the change' })
+    ).not.toBeInTheDocument()
   })
 
   it('reads a report of the service from before this version without inventing counts', () => {
@@ -567,46 +605,36 @@ describe('Upstream price sync report', () => {
     expect(screen.getByText('- groups, - models')).toBeInTheDocument()
   })
 
-  it('tells how to accept the drop of an upstream that is not listed', () => {
+  it('displays a valid empty upstream differently from an invalid response', () => {
     const report = parsePriceSyncReport(
       JSON.stringify({
-        version: 2,
         upstreams: [
           {
-            id: null,
-            name: null,
-            url: 'https://legacy.example',
+            id: 'main',
+            name: 'Empty upstream',
+            url: 'https://upstream.example',
+            ok: true,
+            groups: 0,
+            models: 0,
+          },
+          {
+            id: 'other',
+            name: 'Failing upstream',
+            url: 'https://other.example',
             ok: false,
-            code: 'upstream_dropped',
-            has_token: false,
-            drop: {
-              groups_from: 10,
-              groups_to: 2,
-              models_from: 50,
-              models_to: 5,
-            },
+            code: 'upstream_invalid',
           },
         ],
       })
     )
     renderPriceSync(SYNCED, report)
-
-    expect(
-      screen.getByText(
-        'To accept the change, add this address to the upstreams first.'
-      )
-    ).toBeInTheDocument()
-    expect(
-      screen.queryByRole('button', { name: 'Accept the change' })
-    ).not.toBeInTheDocument()
+    expect(screen.getAllByText('0 groups, 0 models').length).toBeGreaterThan(0)
+    expect(screen.getByText('Invalid upstream response')).toBeInTheDocument()
   })
 
   it('keeps Apply now unavailable while changes are turned off', () => {
     renderPriceSync({ ...SYNCED, enabled: false })
 
     expect(screen.getByRole('button', { name: 'Apply now' })).toBeDisabled()
-    expect(
-      screen.getByRole('button', { name: 'Confirm removals' })
-    ).toBeDisabled()
   })
 })

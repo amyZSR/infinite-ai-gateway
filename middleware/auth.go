@@ -72,6 +72,13 @@ func authHelper(c *gin.Context, minRole int) {
 		if !enforceAccessTokenRoute(c, lookup, true) {
 			return
 		}
+		if lookup.token != nil && lookup.token.InternalOnly && !PriceSyncWriteLocked(c) && priceSyncWriteUsesConfig(c) {
+			release, allowed := lockPriceSyncWrite(c)
+			if !allowed {
+				return
+			}
+			defer release()
+		}
 	}
 	if !validUserInfo(user.Username, user.Role) {
 		abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_USER_INVALID", common.NewMessage("Unauthorized, invalid user info"))

@@ -28,8 +28,7 @@ type UpstreamPriceSyncRulesProps = {
   form: UseFormReturn<PriceSyncSettings>
 }
 
-// UpstreamPriceSyncRules holds the numbers the service works by, a card for
-// each: the markup and margin, the shares that pause it, its intervals.
+// UpstreamPriceSyncRules shows pricing defaults and the upstream schedule.
 export function UpstreamPriceSyncRules(props: UpstreamPriceSyncRulesProps) {
   const { t } = useTranslation()
   return (
@@ -57,39 +56,8 @@ export function UpstreamPriceSyncRules(props: UpstreamPriceSyncRulesProps) {
           />
         </SettingsFormGrid>
       </SettingsCard>
-      <SettingsCard title={t('Safety pauses')} className='shadow-none'>
+      <SettingsCard title={t('Upstream sync interval')} className='shadow-none'>
         <SettingsFormGrid>
-          <PriceSyncNumberField
-            form={props.form}
-            name='max_drop_ratio'
-            label={t('Pause an upstream whose groups or models drop by')}
-            description={t(
-              'A share from 0 to 1 between two reads. Its channels wait until the counts recover or you accept the change. 0 turns this off.'
-            )}
-            step='0.05'
-          />
-          <PriceSyncNumberField
-            form={props.form}
-            name='max_removal_ratio'
-            label={t('Pause a channel that would lose more of its models than')}
-            description={t(
-              'A share from 0 to 1 in one round. The removals wait until you confirm them. 0 turns this off.'
-            )}
-            step='0.05'
-          />
-        </SettingsFormGrid>
-      </SettingsCard>
-      <SettingsCard title={t('Check intervals')} className='shadow-none'>
-        <SettingsFormGrid>
-          <PriceSyncNumberField
-            form={props.form}
-            name='poll_seconds'
-            label={t('Change check interval (seconds)')}
-            description={t(
-              'How often the service asks whether settings, ratios or prices here changed. 5 to 600.'
-            )}
-            min={5}
-          />
           <PriceSyncNumberField
             form={props.form}
             name='upstream_seconds'
@@ -98,15 +66,6 @@ export function UpstreamPriceSyncRules(props: UpstreamPriceSyncRulesProps) {
               'How often the upstream prices are read. 60 to 86400.'
             )}
             min={60}
-          />
-          <PriceSyncNumberField
-            form={props.form}
-            name='full_seconds'
-            label={t('Full check interval (seconds)')}
-            description={t(
-              'The longest the service goes without reading everything here. 600 to 604800.'
-            )}
-            min={600}
           />
         </SettingsFormGrid>
       </SettingsCard>

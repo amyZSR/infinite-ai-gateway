@@ -17,13 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import {
-  cleanup,
-  render,
-  screen,
-  waitFor,
-  within,
-} from '@testing-library/react'
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -44,20 +38,7 @@ function renderCredentials() {
   })
   render(
     <QueryClientProvider client={client}>
-      <UpstreamPriceSyncCredentials
-        upstreams={[
-          {
-            id: 'main',
-            name: 'Main',
-            base_url: 'https://upstream.example',
-            enabled: true,
-            auto_create: true,
-            user_id: 0,
-            group_prefix: '',
-            excluded_groups: '',
-          },
-        ]}
-      />
+      <UpstreamPriceSyncCredentials />
     </QueryClientProvider>
   )
   return userEvent.setup()
@@ -77,7 +58,6 @@ beforeEach(() => {
     upstream_tokens: {
       main: { hint: '…6789', base_url: 'https://upstream.example' },
     },
-    resend_key: '',
     recipients: ['o***@example.com'],
   }
   vi.spyOn(api, 'get').mockImplementation(
@@ -111,127 +91,13 @@ afterEach(() => {
 })
 
 describe('Price sync credentials', () => {
-  it('shows saved credentials by their last characters and masked recipients', async () => {
+  it('only shows the sync service credential', async () => {
     renderCredentials()
-
-    expect(await screen.findByPlaceholderText('Set: …6789')).toBeInTheDocument()
-    expect(screen.getByText('o***@example.com')).toBeInTheDocument()
-    expect(screen.getByText('No token yet')).toBeInTheDocument()
-  })
-
-  it('sends a new upstream token and clears the field', async () => {
-    const request = vi.spyOn(api, 'put').mockResolvedValue({
-      data: {
-        success: true,
-        data: {
-          ...credentials,
-          upstream_tokens: {
-            main: { hint: '…4321', base_url: 'https://upstream.example' },
-          },
-        },
-      },
-    })
-    const user = renderCredentials()
-    const field = await screen.findByLabelText('Access token of Main')
-
-    await user.type(field, 'nap_newUpstreamToken4321')
-    await user.click(screen.getAllByRole('button', { name: 'Save' })[0])
-
-    await waitFor(() =>
-      expect(request).toHaveBeenCalledWith(
-        '/api/option/price_sync/credentials',
-        {
-          upstream_tokens: { main: 'nap_newUpstreamToken4321' },
-        }
-      )
-    )
-    expect(field).toHaveValue('')
-  })
-
-  it('keeps a typed token when the server refuses it, so it can be sent again', async () => {
-    const request = vi.spyOn(api, 'put').mockResolvedValue({
-      data: {
-        success: false,
-        message: 'Save the upstream before entering its token',
-      },
-    })
-    const user = renderCredentials()
-    const field = await screen.findByLabelText('Access token of Main')
-
-    await user.type(field, 'nap_newUpstreamToken4321')
-    await user.click(screen.getAllByRole('button', { name: 'Save' })[0])
-
-    await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
-    expect(field).toHaveValue('nap_newUpstreamToken4321')
-  })
-
-  it('warns when the upstream address changed after its token was entered', async () => {
-    credentials = {
-      ...credentials,
-      upstream_tokens: {
-        main: { hint: '…6789', base_url: 'https://old.example' },
-      },
-    }
-    renderCredentials()
-
+    expect(await screen.findByText('No token yet')).toBeInTheDocument()
+    expect(screen.queryByText('o***@example.com')).not.toBeInTheDocument()
     expect(
-      await screen.findByText(/This token was entered for .*old\.example/)
-    ).toBeInTheDocument()
-  })
-
-  it('clears the token of a removed upstream only after confirming', async () => {
-    credentials = {
-      ...credentials,
-      upstream_tokens: {
-        ...credentials.upstream_tokens,
-        gone: { hint: '…1111', base_url: 'https://gone.example' },
-      },
-    }
-    const request = vi.spyOn(api, 'put').mockResolvedValue({
-      data: { success: true, data: credentials },
-    })
-    const user = renderCredentials()
-
-    expect(
-      await screen.findByText('Tokens of removed upstreams')
-    ).toBeInTheDocument()
-    await user.click(screen.getAllByRole('button', { name: 'Clear' })[1])
-    expect(request).not.toHaveBeenCalled()
-    await user.click(
-      within(await screen.findByRole('alertdialog')).getByRole('button', {
-        name: 'Clear',
-      })
-    )
-
-    await waitFor(() =>
-      expect(request).toHaveBeenCalledWith(
-        '/api/option/price_sync/credentials',
-        { upstream_tokens: { gone: '' } }
-      )
-    )
-  })
-
-  it('removes every recipient after confirming', async () => {
-    const request = vi.spyOn(api, 'put').mockResolvedValue({
-      data: { success: true, data: { ...credentials, recipients: [] } },
-    })
-    const user = renderCredentials()
-
-    await screen.findByText('o***@example.com')
-    // The token of Main, then the recipients.
-    await user.click(screen.getAllByRole('button', { name: 'Clear' })[1])
-    await user.click(
-      within(await screen.findByRole('alertdialog')).getByRole('button', {
-        name: 'Clear',
-      })
-    )
-
-    await waitFor(() =>
-      expect(request).toHaveBeenCalledWith(
-        '/api/option/price_sync/credentials',
-        { recipients: [] }
-      )
-    )
+      screen.queryByLabelText('Access token of Main')
+    ).not.toBeInTheDocument()
   })
 
   it('generates the service token with a proof of its own scope, and shows only its hint', async () => {

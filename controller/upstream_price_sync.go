@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"html"
 	"maps"
 	"net/http"
 	"slices"
@@ -37,6 +38,7 @@ func GetUpstreamPriceSyncRevision(c *gin.Context) {
 	keys := []string{
 		"GroupRatio", "group_ratio_setting.group_ratio",
 		"GroupGroupRatio", "group_ratio_setting.group_group_ratio",
+		"EmailProvider", "SMTPServer", "SMTPAccount", "ResendFrom", "ResendApiKey",
 	}
 	for _, key := range slices.Sorted(maps.Keys(common.OptionMap)) {
 		if (strings.HasPrefix(key, operation_setting.UpstreamPriceSyncOptionPrefix) && key != operation_setting.UpstreamPriceSyncReportOptionKey) ||
@@ -50,8 +52,9 @@ func GetUpstreamPriceSyncRevision(c *gin.Context) {
 		mac.Write([]byte(common.OptionMap[key]))
 		mac.Write([]byte{0})
 	}
+	configRevision := operation_setting.UpstreamPriceSyncConfigRevision()
 	common.OptionMapRWMutex.RUnlock()
-	common.ApiSuccess(c, gin.H{"revision": hex.EncodeToString(mac.Sum(nil)[:16])})
+	common.ApiSuccess(c, gin.H{"revision": hex.EncodeToString(mac.Sum(nil)[:16]), "config_revision": configRevision})
 }
 
 // GetUpstreamPriceSyncCredentials tells the console which credentials the
@@ -75,8 +78,7 @@ func writePriceSyncCredentialsError(c *gin.Context, err error) {
 	common.ApiErrorT(c, "The price sync credentials cannot be saved on the server")
 }
 
-// UpdateUpstreamPriceSyncCredentials saves the upstream tokens, the sending
-// key and the recipients for the service. The audit records which changed,
+// UpdateUpstreamPriceSyncCredentials saves the upstream tokens and recipients for the service. The audit records which changed,
 // never their values.
 func UpdateUpstreamPriceSyncCredentials(c *gin.Context) {
 	var update service.PriceSyncCredentialsUpdate
@@ -99,6 +101,65 @@ func UpdateUpstreamPriceSyncCredentials(c *gin.Context) {
 	}
 	recordManageAudit(c, "price_sync.credentials_update", changes)
 	common.ApiSuccess(c, status)
+}
+
+func UpdateUpstreamPriceSyncUpstreams(c *gin.Context) {
+	var update service.PriceSyncUpstreamsUpdate
+	if err := common.DecodeJson(c.Request.Body, &update); err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid request body."))
+		return
+	}
+	status, err := service.UpdatePriceSyncUpstreams(update)
+	switch {
+	case errors.Is(err, service.ErrPriceSyncUpstreamsChanged):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("The upstream list has changed. Refresh and try again."))
+	case errors.Is(err, service.ErrPriceSyncCredentialsUnavailable):
+		writePriceSyncCredentialsError(c, err)
+	case err != nil:
+		common.ApiError(c, err)
+	default:
+		recordManageAudit(c, "price_sync.credentials_update", map[string]any{"upstreams": len(update.Upstreams), "upstream_tokens": len(update.Tokens)})
+		common.ApiSuccess(c, status)
+	}
+}
+
+// SendUpstreamPriceSyncEmail uses the gateway's configured mail provider.
+func SendUpstreamPriceSyncEmail(c *gin.Context) {
+	recipients, allowed, err := service.PriceSyncMailRecipients(c.GetInt("access_token_id"))
+	if err != nil {
+		writePriceSyncCredentialsError(c, err)
+		return
+	}
+	if !allowed {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("This access token cannot make this change"))
+		return
+	}
+	if len(recipients) == 0 {
+		common.ApiErrorT(c, "Recipients")
+		return
+	}
+	var notice struct {
+		Subject string `json:"subject"`
+		Text    string `json:"text"`
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 512<<10)
+	if err := common.DecodeJson(c.Request.Body, &notice); err != nil ||
+		len(notice.Subject) == 0 || len(notice.Subject) > 512 || strings.ContainsAny(notice.Subject, "\r\n") ||
+		len(notice.Text) == 0 || len(notice.Text) > 256<<10 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid request body."))
+		return
+	}
+	content := "<pre style=\"white-space:pre-wrap;font-family:inherit\">" + html.EscapeString(notice.Text) + "</pre>"
+	if err := common.SendEmail(notice.Subject, strings.Join(recipients, ";"), content); err != nil {
+		var message *common.Message
+		if errors.As(err, &message) {
+			common.ApiError(c, message)
+		} else {
+			common.ApiErrorT(c, "Email delivery failed")
+		}
+		return
+	}
+	common.ApiSuccess(c, nil)
 }
 
 // GenerateUpstreamPriceSyncToken replaces the service's access token: a new

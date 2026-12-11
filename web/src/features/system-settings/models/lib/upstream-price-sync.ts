@@ -22,6 +22,8 @@ import * as z from 'zod'
 // The price sync service of the deploy kit reads these settings and writes
 // its report; the server only stores and checks them. Credentials are not
 // settings: they go to the service in a file (see the credentials API below).
+export const PRICE_SYNC_CREDENTIALS_KEY = ['upstream-price-sync', 'credentials']
+
 export const PRICE_SYNC_KEYS = {
   enabled: 'upstream_price_sync.enabled',
   locked: 'upstream_price_sync.locked',
@@ -505,6 +507,19 @@ export function priceSyncSettingsFromOptions(
 }
 
 // priceSyncOptionValues is what each setting saves as.
+export function packPriceSyncUpstreams(upstreams: PriceSyncUpstream[]) {
+  return upstreams.map((upstream) => ({
+    id: upstream.id,
+    name: upstream.name,
+    base_url: upstream.base_url,
+    enabled: upstream.enabled,
+    auto_create: upstream.auto_create,
+    ...(upstream.user_id > 0 ? { user_id: upstream.user_id } : {}),
+    ...(upstream.group_prefix ? { group_prefix: upstream.group_prefix } : {}),
+    excluded_groups: splitGroups(upstream.excluded_groups),
+  }))
+}
+
 export function priceSyncOptionValues(
   values: PriceSyncSettings
 ): Record<string, string | number | boolean> {
@@ -520,18 +535,7 @@ export function priceSyncOptionValues(
     [PRICE_SYNC_KEYS.max_drop_ratio]: values.max_drop_ratio,
     [PRICE_SYNC_KEYS.max_removal_ratio]: values.max_removal_ratio,
     [PRICE_SYNC_KEYS.upstreams]: JSON.stringify(
-      values.upstreams.map((upstream) => ({
-        id: upstream.id,
-        name: upstream.name,
-        base_url: upstream.base_url,
-        enabled: upstream.enabled,
-        auto_create: upstream.auto_create,
-        ...(upstream.user_id > 0 ? { user_id: upstream.user_id } : {}),
-        ...(upstream.group_prefix
-          ? { group_prefix: upstream.group_prefix }
-          : {}),
-        excluded_groups: splitGroups(upstream.excluded_groups),
-      }))
+      packPriceSyncUpstreams(values.upstreams)
     ),
     [PRICE_SYNC_KEYS.auto_channel]: JSON.stringify({
       type: values.auto_channel.type,
@@ -659,6 +663,7 @@ export type PriceSyncUpstreamState = {
   models: number | null
   has_token: boolean
   token_error: string | null
+  message: string | null
   drop: {
     groups_from: number
     groups_to: number
@@ -786,13 +791,11 @@ export type PriceSyncCredentials = {
   // The last characters of each upstream's token, and the address it was
   // entered for: the service sends it nowhere else.
   upstream_tokens: Record<string, { hint: string; base_url: string }>
-  resend_key: string
   recipients: string[]
 }
 
 export type PriceSyncCredentialsUpdate = {
   upstream_tokens?: Record<string, string>
-  resend_key?: string
   recipients?: string[]
 }
 
@@ -830,6 +833,8 @@ export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
       return t('Channel {{channel}} redirects models and is not synced', params)
     case 'no_base_url':
       return t('Channel {{channel}} has no API address', params)
+    case 'upstream_invalid':
+      return t('Invalid upstream response')
     case 'upstream_unreachable':
       if (params.message) {
         return t(
@@ -880,6 +885,8 @@ export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
         'Channel {{channel}} (upstream group {{group}}) only has models left whose upstream price cannot be copied, and its model list cannot be emptied. Disable the channel now: until then they sell at the old price',
         params
       )
+    case 'upstream_address_mismatch':
+      return t('The channel address differs from its upstream address.')
     case 'no_overlap':
       return t(
         'None of the models of channel {{channel}} are in upstream group {{group}}, which usually means the group is wrong, so the channel was left as it is. To replace all its models, empty its model list first',
@@ -1179,14 +1186,35 @@ export function priceSyncCommandResultText(
     case 'unknown_upstream':
       return t('That upstream is no longer listed')
     case 'notify_not_configured':
-      return t(
-        'Set the sending key, the recipients and a sender first (the sender defaults to the console’s Resend sender)'
-      )
+      return t('Set the system email provider and add at least one recipient.')
     case 'notify_failed':
       return t('The test email could not be sent: {{message}}', {
         message: result.message ?? '',
       })
     default:
       return t('The service could not finish the request')
+  }
+}
+
+// upstreamStateText says how the last read of an upstream went.
+export function upstreamStateText(
+  t: TFunction,
+  upstream: PriceSyncUpstreamState
+) {
+  if (upstream.ok) {
+    return t('{{groups}} groups, {{models}} models', {
+      groups: upstream.groups ?? '-',
+      models: upstream.models ?? '-',
+    })
+  }
+  switch (upstream.code) {
+    case 'upstream_invalid':
+      return t('Invalid upstream response')
+    case 'upstream_token_refused':
+      return t('Paused: token refused')
+    case 'upstream_token_unbound':
+      return t('Paused: token entered for another address')
+    default:
+      return t('Unreachable')
   }
 }

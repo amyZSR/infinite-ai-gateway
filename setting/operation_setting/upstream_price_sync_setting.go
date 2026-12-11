@@ -1,7 +1,11 @@
 package operation_setting
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"maps"
 	"math"
 	"net"
 	"net/mail"
@@ -10,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -36,8 +41,35 @@ const (
 	UpstreamPriceSyncReportOptionKey          = "upstream_price_sync.report"
 
 	// UpstreamPriceSyncOptionPrefix starts every key of these settings.
-	UpstreamPriceSyncOptionPrefix = "upstream_price_sync."
+	UpstreamPriceSyncOptionPrefix         = "upstream_price_sync."
+	UpstreamPriceSyncConfigRevisionKey    = "PriceSyncConfigRevision"
+	UpstreamPriceSyncConfigRevisionHeader = "X-Price-Sync-Config-Revision"
 )
+
+// UpstreamPriceSyncConfigWrites serializes console configuration edits with
+// the worker's conditional writes in the gateway process.
+var UpstreamPriceSyncConfigWrites sync.Mutex
+
+func IsUpstreamPriceSyncConfigOption(key string) bool {
+	return strings.HasPrefix(key, UpstreamPriceSyncOptionPrefix) &&
+		key != UpstreamPriceSyncReportOptionKey && key != UpstreamPriceSyncCommandOptionKey
+}
+
+// UpstreamPriceSyncConfigRevision hashes the settings that a worker plans
+// against. The caller holds OptionMapRWMutex so it can return the revision and
+// settings from the same snapshot.
+func UpstreamPriceSyncConfigRevision() string {
+	hash := hmac.New(sha256.New, []byte(common.SessionSecret))
+	for _, key := range slices.Sorted(maps.Keys(common.OptionMap)) {
+		if IsUpstreamPriceSyncConfigOption(key) {
+			hash.Write([]byte(key))
+			hash.Write([]byte{0})
+			hash.Write([]byte(common.OptionMap[key]))
+			hash.Write([]byte{0})
+		}
+	}
+	return hex.EncodeToString(hash.Sum(nil))
+}
 
 // UpstreamPriceSyncMaxMarkup bounds the markup, so a mistyped one such as 13
 // for 1.3 is refused instead of charging users ten times the price.
@@ -230,7 +262,8 @@ func upstreamPriceSyncFloat(key string, fallback float64) float64 {
 	return parsed
 }
 
-func upstreamPriceSyncStoredChannels() []UpstreamPriceSyncChannel {
+// UpstreamPriceSyncChannels returns the stored sync bindings.
+func UpstreamPriceSyncChannels() []UpstreamPriceSyncChannel {
 	common.OptionMapRWMutex.RLock()
 	value := common.OptionMap[UpstreamPriceSyncChannelsOptionKey]
 	common.OptionMapRWMutex.RUnlock()
@@ -288,14 +321,6 @@ func UpstreamPriceSyncUpstreams() []UpstreamPriceSyncUpstream {
 		return nil
 	}
 	return upstreams
-}
-
-// UpstreamPriceSyncChannelListed reports whether a channel is one of the
-// synced channels.
-func UpstreamPriceSyncChannelListed(channelID int) bool {
-	return slices.ContainsFunc(upstreamPriceSyncStoredChannels(), func(channel UpstreamPriceSyncChannel) bool {
-		return channel.ChannelID == channelID
-	})
 }
 
 // ValidUpstreamPriceSyncID accepts an upstream id: lowercase letters, digits
@@ -445,7 +470,7 @@ func validateUpstreamPriceSyncMinMargin(value string) error {
 		return common.NewMessage("Raise the default markup to at least {{min}} first", params)
 	}
 	var below []string
-	for _, channel := range upstreamPriceSyncStoredChannels() {
+	for _, channel := range UpstreamPriceSyncChannels() {
 		if channel.Markup != 0 && !marginAllows(channel.Markup, minMargin) {
 			below = append(below, fmt.Sprintf("#%d", channel.ChannelID))
 		}

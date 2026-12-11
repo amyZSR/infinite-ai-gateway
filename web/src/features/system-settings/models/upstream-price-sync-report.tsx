@@ -16,101 +16,37 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { toast } from 'sonner'
 
-import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
 import { formatTimestampToDate } from '@/lib/format'
-import { handleServerError } from '@/lib/handle-server-error'
-import { requireServerSuccess } from '@/lib/server-error-message'
 
-import { updateSystemOption } from '../api'
 import { SettingsCard } from '../components/settings-card'
+import type { usePriceSyncCommand } from '../hooks/use-price-sync-command'
 import {
-  PRICE_SYNC_KEYS,
   priceSyncAlertText,
   priceSyncCommandResultText,
   priceSyncHistoryText,
-  priceSyncReasonText,
-  type PriceSyncAction,
-  type PriceSyncRemoval,
   type PriceSyncReport,
 } from './lib/upstream-price-sync'
 import { UpstreamPriceSyncAdmission } from './upstream-price-sync-admission'
 import { UpstreamPriceSyncChannels } from './upstream-price-sync-channels'
 
-// While the service works on a request, the page reloads the report this
-// often, for at most this long.
-const POLL_MS = 5000
-const WAIT_LIMIT_MS = 2 * 60 * 1000
 const HISTORY_SHOWN = 10
-
-type CommandRequest = {
-  action: PriceSyncAction
-  removal_id?: string
-  upstream_id?: string
-}
 
 type UpstreamPriceSyncReportProps = {
   report: PriceSyncReport | null
   enabled: boolean
+  commands: ReturnType<typeof usePriceSyncCommand>
 }
 
 export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
   const { t } = useTranslation()
-  const queryClient = useQueryClient()
-  const [sent, setSent] = useState<{ id: string; at: number } | null>(null)
-  const [timedOut, setTimedOut] = useState(false)
-  const [confirming, setConfirming] = useState<PriceSyncRemoval | null>(null)
   const report = props.report
-  const lastCommand = report?.last_command ?? null
-  const waiting = sent !== null && lastCommand?.id !== sent.id && !timedOut
-
-  useEffect(() => {
-    if (!waiting || sent === null) return
-    const timer = window.setInterval(() => {
-      if (Date.now() - sent.at > WAIT_LIMIT_MS) {
-        setTimedOut(true)
-        return
-      }
-      void queryClient.invalidateQueries({ queryKey: ['system-options'] })
-    }, POLL_MS)
-    return () => window.clearInterval(timer)
-  }, [waiting, sent, queryClient])
-
-  const send = useMutation({
-    mutationFn: async (request: CommandRequest) => {
-      const command = {
-        ...request,
-        id: crypto.randomUUID(),
-        requested_at: Math.floor(Date.now() / 1000),
-      }
-      requireServerSuccess(
-        await updateSystemOption({
-          key: PRICE_SYNC_KEYS.command,
-          value: JSON.stringify(command),
-        })
-      )
-      return command
-    },
-    onSuccess: (command) => {
-      setSent({ id: command.id, at: Date.now() })
-      setTimedOut(false)
-      setConfirming(null)
-      toast.success(t('Sent to the price sync service'))
-    },
-    onError: (error) => {
-      handleServerError(error, t('Failed to send the request'))
-    },
-  })
-
+  const { send, waiting, timedOut, lastCommand, busy } = props.commands
   const openAlerts = report?.alerts.filter((alert) => !alert.acknowledged) ?? []
-  const busy = waiting || send.isPending
   let mode = t('Report only')
   if (report?.enabled) {
     mode = report.locked ? t('Locked') : t('Applying changes')
@@ -191,23 +127,7 @@ export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
                 {t('Acknowledge alerts')}
               </Button>
             )}
-            <Button
-              type='button'
-              variant='outline'
-              size='sm'
-              disabled={busy}
-              onClick={() => send.mutate({ action: 'test_notify' })}
-            >
-              {t('Send a test email')}
-            </Button>
           </div>
-          {!props.enabled && (
-            <p className='text-muted-foreground text-sm'>
-              {t(
-                'Apply now and Confirm removals need Allow changes to be on and saved.'
-              )}
-            </p>
-          )}
           {waiting && (
             <p className='text-muted-foreground flex items-center gap-2 text-sm'>
               <Spinner aria-hidden='true' />
@@ -250,61 +170,6 @@ export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
               ))}
             </ul>
           )}
-
-          {report?.removals.map((removal) => (
-            <div
-              key={`${removal.channel_id}-${removal.id}`}
-              className='flex flex-col gap-2 rounded-md border p-3'
-            >
-              <p className='text-sm'>
-                {t(
-                  'Channel {{channel}} would lose these models at once. So many removals in one go can mean the upstream is having trouble, so they wait for you:',
-                  { channel: removal.channel_id }
-                )}
-              </p>
-              <ul className='text-muted-foreground text-sm'>
-                {removal.items.map((item) => (
-                  <li key={item.model}>
-                    {t('{{model}} ({{reason}})', {
-                      model: item.model,
-                      reason: priceSyncReasonText(t, item.reason),
-                    })}
-                  </li>
-                ))}
-              </ul>
-              <div>
-                <Button
-                  type='button'
-                  variant='destructive'
-                  size='sm'
-                  disabled={busy || !props.enabled}
-                  onClick={() => setConfirming(removal)}
-                >
-                  {t('Confirm removals')}
-                </Button>
-              </div>
-            </div>
-          ))}
-          <ConfirmDialog
-            open={confirming !== null}
-            onOpenChange={(open) => {
-              if (!open) setConfirming(null)
-            }}
-            title={t('Remove these models from synced channels?')}
-            desc={t(
-              'The service removes exactly the models listed. If the list has changed by then, it removes nothing and asks again.'
-            )}
-            destructive
-            confirmText={t('Confirm removals')}
-            isLoading={send.isPending}
-            handleConfirm={() =>
-              confirming &&
-              send.mutate({
-                action: 'confirm_removals',
-                removal_id: confirming.id,
-              })
-            }
-          />
         </div>
       </SettingsCard>
 
@@ -316,13 +181,7 @@ export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
           )}
           className='shadow-none'
         >
-          <UpstreamPriceSyncAdmission
-            report={report}
-            busy={busy}
-            onAcceptDrop={(upstreamId) =>
-              send.mutate({ action: 'accept_drop', upstream_id: upstreamId })
-            }
-          />
+          <UpstreamPriceSyncAdmission report={report} />
         </SettingsCard>
       )}
       {report && report.channels.length > 0 && (

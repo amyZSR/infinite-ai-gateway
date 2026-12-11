@@ -1,6 +1,10 @@
 package controller
 
 import (
+	"bufio"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -220,6 +225,8 @@ func newPriceSyncCredentialsRouter() *gin.Engine {
 	option.GET("/price_sync/credentials", GetUpstreamPriceSyncCredentials)
 	option.PUT("/price_sync/credentials", UpdateUpstreamPriceSyncCredentials)
 	option.POST("/price_sync/token", GenerateUpstreamPriceSyncToken)
+	option.PUT("/price_sync/upstreams", UpdateUpstreamPriceSyncUpstreams)
+	option.POST("/price_sync/send_email", SendUpstreamPriceSyncEmail)
 	return router
 }
 
@@ -242,7 +249,6 @@ func TestUpstreamPriceSyncCredentialsStayInTheFile(t *testing.T) {
 	router := newPriceSyncCredentialsRouter()
 	_, browser := createAccessTokenTestSession(t, user.Id, "price-sync-credentials")
 	const upstreamToken = "nap_upstreamSecretValue0123456789"
-	const resendKey = "re_sendingKeyValue_abcdef4321"
 	common.OptionMapRWMutex.Lock()
 	if common.OptionMap == nil {
 		common.OptionMap = map[string]string{}
@@ -259,14 +265,14 @@ func TestUpstreamPriceSyncCredentialsStayInTheFile(t *testing.T) {
 	response := accessTokenRequest(router, "GET", "/api/option/price_sync/credentials", browser, "", "")
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	assert.Contains(t, response.Body.String(), `"available":false`)
-	response = accessTokenRequest(router, "PUT", "/api/option/price_sync/credentials", browser, "", `{"resend_key":"`+resendKey+`"}`)
+	response = accessTokenRequest(router, "PUT", "/api/option/price_sync/credentials", browser, "", `{"recipients":["ops@example.com"]}`)
 	assert.Contains(t, response.Body.String(), "This server has no directory for the price sync credentials (PRICE_SYNC_CREDENTIALS_DIR)")
 
 	dir := filepath.Join(t.TempDir(), "price-sync")
 	t.Setenv("PRICE_SYNC_CREDENTIALS_DIR", dir)
 	response = accessTokenRequest(router, "PUT", "/api/option/price_sync/credentials", browser, "", `{"upstream_tokens":{"other":"`+upstreamToken+`"}}`)
 	assert.Contains(t, response.Body.String(), "Save the upstream before entering its token")
-	body := `{"upstream_tokens":{"main":"` + upstreamToken + `"},"resend_key":"` + resendKey + `","recipients":["ops@example.com","owner@example.com","ops@example.com"]}`
+	body := `{"upstream_tokens":{"main":"` + upstreamToken + `"},"recipients":["ops@example.com","owner@example.com","ops@example.com"]}`
 	response = accessTokenRequest(router, "PUT", "/api/option/price_sync/credentials", browser, "", body)
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	var saved struct {
@@ -276,14 +282,14 @@ func TestUpstreamPriceSyncCredentialsStayInTheFile(t *testing.T) {
 	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &saved))
 	require.True(t, saved.Success)
 	assert.Equal(t, map[string]service.PriceSyncUpstreamTokenState{"main": {Hint: "…6789", BaseURL: "https://upstream.example"}}, saved.Data.UpstreamTokens)
-	assert.Equal(t, "…4321", saved.Data.ResendKey)
 	assert.Equal(t, []string{"o***@example.com", "o***@example.com"}, saved.Data.Recipients)
-	for _, secret := range []string{upstreamToken, resendKey, "ops@example.com", "owner@example.com"} {
+	for _, secret := range []string{upstreamToken, "ops@example.com", "owner@example.com"} {
 		assert.NotContains(t, response.Body.String(), secret)
 	}
 	stored := readPriceSyncCredentialsFile(t, dir)
 	assert.Equal(t, map[string]service.PriceSyncUpstreamCredential{"main": {Token: upstreamToken, BaseURL: "https://upstream.example"}}, stored.UpstreamTokens)
-	assert.Equal(t, resendKey, stored.ResendKey)
+	require.NotNil(t, stored.MailEnabled)
+	assert.True(t, *stored.MailEnabled)
 	assert.Equal(t, []string{"ops@example.com", "owner@example.com"}, stored.Recipients)
 	info, err := os.Stat(filepath.Join(dir, "credentials.json"))
 	require.NoError(t, err)
@@ -294,7 +300,6 @@ func TestUpstreamPriceSyncCredentialsStayInTheFile(t *testing.T) {
 	for _, invalid := range []string{
 		`{"upstream_tokens":{"Main":"` + upstreamToken + `"}}`,
 		`{"upstream_tokens":{"main":"short"}}`,
-		`{"resend_key":"has a space in it"}`,
 		`{"recipients":["not an address"]}`,
 	} {
 		response = accessTokenRequest(router, "PUT", "/api/option/price_sync/credentials", browser, "", invalid)
@@ -309,18 +314,18 @@ func TestUpstreamPriceSyncCredentialsStayInTheFile(t *testing.T) {
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	stored = readPriceSyncCredentialsFile(t, dir)
 	assert.Empty(t, stored.UpstreamTokens)
-	assert.Equal(t, resendKey, stored.ResendKey, "a key left out stays")
+	assert.Len(t, stored.Recipients, 2, "recipients left out stay")
 	assert.NoFileExists(t, leftover)
 	foreign := filepath.Join(dir, "one-api.db")
 	require.NoError(t, os.WriteFile(foreign, []byte("data"), 0o600))
-	response = accessTokenRequest(router, "PUT", "/api/option/price_sync/credentials", browser, "", `{"resend_key":""}`)
+	response = accessTokenRequest(router, "PUT", "/api/option/price_sync/credentials", browser, "", `{"recipients":[]}`)
 	assert.Contains(t, response.Body.String(), "The price sync credentials cannot be saved on the server")
-	assert.Equal(t, resendKey, readPriceSyncCredentialsFile(t, dir).ResendKey)
+	assert.Len(t, readPriceSyncCredentialsFile(t, dir).Recipients, 2)
 	require.NoError(t, os.Remove(foreign))
 
 	scoped, _ := createScopedAccessToken(t, user.Id, 0, "option:read", "option:write")
 	for _, method := range []string{"GET", "PUT"} {
-		response = accessTokenRequest(router, method, "/api/option/price_sync/credentials", scoped, "", `{"resend_key":""}`)
+		response = accessTokenRequest(router, method, "/api/option/price_sync/credentials", scoped, "", `{"recipients":[]}`)
 		assert.Equal(t, http.StatusForbidden, response.Code)
 		assert.Contains(t, response.Body.String(), `"code":"AUTH_SESSION_REQUIRED"`, method)
 	}
@@ -332,9 +337,219 @@ func TestUpstreamPriceSyncCredentialsStayInTheFile(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(encoded), `"upstream_tokens_set":["main"]`)
 	assert.Contains(t, string(encoded), `"upstream_token_addresses":{"main":"https://upstream.example"}`)
-	for _, secret := range []string{upstreamToken, resendKey, "ops@example.com"} {
+	for _, secret := range []string{upstreamToken, "ops@example.com"} {
 		assert.NotContains(t, string(encoded), secret)
 	}
+}
+
+func TestPriceSyncMigrationAndRemoval(t *testing.T) {
+	setupUpstreamPriceSyncTest(t)
+	dir := filepath.Join(t.TempDir(), "price-sync")
+	t.Setenv("PRICE_SYNC_CREDENTIALS_DIR", dir)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+
+	legacy := "https://legacy.example/"
+	legacyWithoutSlash := "https://legacy.example"
+	saved := "https://saved.example"
+	other := "https://other.example/api"
+	ineligible := "http://public.example"
+	notEnrolled := "https://not-enrolled.example"
+	require.NoError(t, model.DB.Create(&[]model.Channel{
+		{Id: 73, Name: "Legacy channel", BaseURL: &legacy},
+		{Id: 74, Name: "Same address", BaseURL: &legacyWithoutSlash},
+		{Id: 75, Name: "Saved upstream", BaseURL: &saved},
+		{Id: 76, Name: "Another upstream", BaseURL: &other},
+		{Id: 77, Name: "Unsupported address", BaseURL: &ineligible},
+		{Id: 78, Name: "Channel outside price sync", BaseURL: &notEnrolled},
+	}).Error)
+
+	require.NoError(t, model.UpdateOption(operation_setting.UpstreamPriceSyncChannelsOptionKey,
+		`[{"channel_id":73,"upstream_group":"default","auto_apply":true},{"channel_id":74,"upstream_group":"extra","auto_apply":false},
+		  {"channel_id":75,"upstream_group":"default","auto_apply":true},{"channel_id":76,"upstream_group":"default","auto_apply":true},
+		  {"channel_id":77,"upstream_group":"default","auto_apply":true}]`))
+	require.NoError(t, model.UpdateOption(operation_setting.UpstreamPriceSyncUpstreamsOptionKey,
+		`[{"id":"saved","name":"Saved upstream","base_url":"https://saved.example","enabled":false,"auto_create":true}]`))
+
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "credentials.json"), []byte(
+		`{"version":2,"upstream_tokens":{"legacy-account":{"token":"fixture-provider-token","base_url":"https://legacy.example"}}}`,
+	), 0o600))
+
+	require.NoError(t, service.MigratePriceSyncUpstreams())
+	upstreams := operation_setting.UpstreamPriceSyncUpstreams()
+	require.Len(t, upstreams, 3)
+	assert.Equal(t, "saved", upstreams[0].ID)
+	assert.False(t, upstreams[0].Enabled)
+	assert.True(t, upstreams[0].AutoCreate)
+	assert.Equal(t, "legacy-account", upstreams[1].ID)
+	assert.Equal(t, "legacy.example", upstreams[1].Name)
+	assert.Equal(t, legacyWithoutSlash, upstreams[1].BaseURL)
+	assert.True(t, upstreams[1].Enabled)
+	assert.False(t, upstreams[1].AutoCreate)
+	assert.Equal(t, other, upstreams[2].BaseURL)
+	assert.Equal(t, "other.example", upstreams[2].Name)
+	assert.False(t, upstreams[2].AutoCreate)
+	bindings := operation_setting.UpstreamPriceSyncChannels()
+	require.Len(t, bindings, 5)
+	assert.Equal(t, "legacy-account", bindings[0].UpstreamID)
+	assert.Equal(t, "legacy-account", bindings[1].UpstreamID)
+	assert.False(t, bindings[1].AutoApply)
+	assert.Equal(t, "saved", bindings[2].UpstreamID)
+	assert.Equal(t, upstreams[2].ID, bindings[3].UpstreamID)
+	assert.Empty(t, bindings[4].UpstreamID)
+	status, err := service.GetPriceSyncCredentialsStatus()
+	require.NoError(t, err)
+	assert.Equal(t, legacyWithoutSlash, status.UpstreamTokens["legacy-account"].BaseURL)
+
+	_, err = service.UpdatePriceSyncUpstreams(service.PriceSyncUpstreamsUpdate{
+		Expected: upstreams, Upstreams: []operation_setting.UpstreamPriceSyncUpstream{upstreams[0], upstreams[2]},
+	})
+	require.NoError(t, err)
+	require.NoError(t, service.MigratePriceSyncUpstreams())
+	assert.Len(t, operation_setting.UpstreamPriceSyncUpstreams(), 2)
+	assert.Len(t, operation_setting.UpstreamPriceSyncChannels(), 3)
+	assert.Empty(t, readPriceSyncCredentialsFile(t, service.PriceSyncCredentialsDir()).UpstreamTokens)
+	require.NoError(t, model.DB.First(&model.Channel{}, 73).Error, "the existing channel survives removal")
+}
+
+func TestPriceSyncMailUsesSystemProviderAndSavedRecipients(t *testing.T) {
+	user, _ := setupAccessTokenAudit(t)
+	require.NoError(t, model.DB.Model(user).Update("role", common.RoleRootUser).Error)
+	configureEmailDelivery(t, map[string]string{
+		"EmailProvider": "resend", "ResendApiKey": "system-mail-key", "ResendFrom": "sender@example.com",
+	})
+	t.Setenv("PRICE_SYNC_CREDENTIALS_DIR", filepath.Join(t.TempDir(), "price-sync"))
+	recipients := []string{"one@example.com", "two@example.com"}
+	_, _, err := service.UpdatePriceSyncCredentials(service.PriceSyncCredentialsUpdate{Recipients: &recipients})
+	require.NoError(t, err)
+	_, err = service.MintPriceSyncToken(user.Id)
+	require.NoError(t, err)
+	token := readPriceSyncCredentialsFile(t, service.PriceSyncCredentialsDir()).Token
+	router := newPriceSyncCredentialsRouter()
+	sent := 0
+	http.DefaultTransport = emailHTTPTransport(func(request *http.Request) (*http.Response, error) {
+		sent++
+		assert.Equal(t, "Bearer system-mail-key", request.Header.Get("Authorization"))
+		var body struct {
+			To   []string `json:"to"`
+			HTML string   `json:"html"`
+		}
+		require.NoError(t, common.DecodeJson(request.Body, &body))
+		assert.Equal(t, recipients, body.To)
+		assert.Contains(t, body.HTML, "&lt;b&gt;sample&lt;/b&gt;")
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"id":"price-sync-test"}`)), Header: make(http.Header)}, nil
+	})
+	const payload = `{"subject":"Test","text":"<b>sample</b>","to":["ignored@example.com"]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/option/price_sync/send_email", strings.NewReader(payload))
+	req.RemoteAddr = "127.0.0.1:50001"
+	req.Header.Set("Authorization", "Bearer "+token)
+	out := httptest.NewRecorder()
+	router.ServeHTTP(out, req)
+	assert.Contains(t, out.Body.String(), `"success":true`)
+	assert.Equal(t, 1, sent)
+
+	scoped, _ := createScopedAccessToken(t, user.Id, 0, "option:write")
+	refused := accessTokenRequest(router, http.MethodPost, "/api/option/price_sync/send_email", scoped, "", payload)
+	assert.Equal(t, http.StatusForbidden, refused.Code)
+	assert.Equal(t, 1, sent)
+}
+
+func TestPriceSyncSMTPErrorDoesNotExposeSavedRecipient(t *testing.T) {
+	user, _ := setupAccessTokenAudit(t)
+	require.NoError(t, model.DB.Model(user).Update("role", common.RoleRootUser).Error)
+	configureEmailDelivery(t, map[string]string{"EmailProvider": "smtp"})
+	port, ssl, startTLS, token := common.SMTPPort, common.SMTPSSLEnabled, common.SMTPStartTLSEnabled, common.SMTPToken
+	t.Cleanup(func() {
+		common.SMTPPort, common.SMTPSSLEnabled, common.SMTPStartTLSEnabled, common.SMTPToken = port, ssl, startTLS, token
+	})
+	t.Setenv("PRICE_SYNC_CREDENTIALS_DIR", filepath.Join(t.TempDir(), "price-sync"))
+	addresses := []string{"fixture-ops@example.invalid"}
+	_, _, err := service.UpdatePriceSyncCredentials(service.PriceSyncCredentialsUpdate{Recipients: &addresses})
+	require.NoError(t, err)
+	_, err = service.MintPriceSyncToken(user.Id)
+	require.NoError(t, err)
+	internal := readPriceSyncCredentialsFile(t, service.PriceSyncCredentialsDir()).Token
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+	common.SMTPServer, common.SMTPFrom, common.SMTPToken = "127.0.0.1", "gateway@example.invalid", ""
+	common.SMTPPort, common.SMTPSSLEnabled, common.SMTPStartTLSEnabled = l.Addr().(*net.TCPAddr).Port, false, false
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = fmt.Fprint(conn, "220 fixture ESMTP\r\n")
+		lines := bufio.NewScanner(conn)
+		for lines.Scan() {
+			if strings.HasPrefix(lines.Text(), "RCPT TO:") {
+				_, _ = fmt.Fprint(conn, "550 5.1.1 fixture-ops@example.invalid rejected\r\n")
+				return
+			}
+			_, _ = fmt.Fprint(conn, "250 OK\r\n")
+		}
+	}()
+	req := httptest.NewRequest(http.MethodPost, "/api/option/price_sync/send_email", strings.NewReader(`{"subject":"Fixture","text":"Fixture"}`))
+	req.RemoteAddr = "127.0.0.1:4510"
+	req.Header.Set("Authorization", "Bearer "+internal)
+	out := httptest.NewRecorder()
+	newPriceSyncCredentialsRouter().ServeHTTP(out, req)
+	require.Contains(t, out.Body.String(), "Email delivery failed")
+	require.NotContains(t, out.Body.String(), addresses[0])
+}
+
+func TestPriceSyncStaleWritesCannotUndoUpstreamChanges(t *testing.T) {
+	user, _ := setupAccessTokenAudit(t)
+	require.NoError(t, model.DB.Model(user).Update("role", common.RoleRootUser).Error)
+	configureEmailDelivery(t, map[string]string{operation_setting.UpstreamPriceSyncEnabledOptionKey: "true"})
+	t.Setenv("PRICE_SYNC_CREDENTIALS_DIR", filepath.Join(t.TempDir(), "price-sync"))
+	_, err := service.MintPriceSyncToken(user.Id)
+	require.NoError(t, err)
+	internal := readPriceSyncCredentialsFile(t, service.PriceSyncCredentialsDir()).Token
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+	address := "https://fixture.invalid"
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 73, Name: "Fixture", BaseURL: &address}).Error)
+	require.NoError(t, model.UpdateOption(operation_setting.UpstreamPriceSyncUpstreamsOptionKey, `[{"id":"fixture","name":"Fixture","base_url":"https://fixture.invalid","enabled":true}]`))
+	const bindingsKey = operation_setting.UpstreamPriceSyncChannelsOptionKey
+	require.NoError(t, model.UpdateOption(bindingsKey, `[{"channel_id":73,"upstream_group":"default","auto_apply":true}]`))
+	staleList := storedOption(t, bindingsKey)
+	common.OptionMapRWMutex.RLock()
+	staleRevision := operation_setting.UpstreamPriceSyncConfigRevision()
+	common.OptionMapRWMutex.RUnlock()
+
+	middleware.DeclareAccessTokenPermissionRoute(http.MethodPost, "/api/channel/:id/status", authz.ChannelOperate)
+	router := newPriceSyncCredentialsRouter()
+	router.PUT("/api/option/", middleware.RootAuth(), UpdateOption)
+	router.POST("/api/channel/:id/status", middleware.AdminAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:4510"
+		req.Header.Set("Authorization", "Bearer "+internal)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(operation_setting.UpstreamPriceSyncConfigRevisionHeader, staleRevision)
+		out := httptest.NewRecorder()
+		router.ServeHTTP(out, req)
+		return out
+	}
+	require.Equal(t, http.StatusNoContent, request(http.MethodPost, "/api/channel/73/status", `{"status":2}`).Code)
+	current := operation_setting.UpstreamPriceSyncUpstreams()
+	paused := append([]operation_setting.UpstreamPriceSyncUpstream{}, current...)
+	paused[0].Enabled = false
+	_, err = service.UpdatePriceSyncUpstreams(service.PriceSyncUpstreamsUpdate{Expected: current, Upstreams: paused})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusForbidden, request(http.MethodPost, "/api/channel/73/status", `{"status":2}`).Code)
+	_, err = service.UpdatePriceSyncUpstreams(service.PriceSyncUpstreamsUpdate{Expected: paused, Upstreams: []operation_setting.UpstreamPriceSyncUpstream{}})
+	require.NoError(t, err)
+
+	workerList := strings.TrimSuffix(staleList, "]") + `,{"channel_id":74,"upstream_id":"other","upstream_group":"default","auto_apply":true}]`
+	body, err := common.Marshal(OptionUpdateRequest{Key: bindingsKey, Value: workerList})
+	require.NoError(t, err)
+	response := request(http.MethodPut, "/api/option/", string(body))
+	require.Equal(t, http.StatusConflict, response.Code, response.Body.String())
+	require.Contains(t, response.Body.String(), "PRICE_SYNC_SETTINGS_CHANGED")
+	require.Empty(t, operation_setting.UpstreamPriceSyncChannels())
 }
 
 func issuePriceSyncTokenProof(t *testing.T, identity service.AuthIdentity) string {

@@ -378,6 +378,11 @@ func InitResources() error {
 		}
 	}
 	model.InitOptionMap()
+	if common.IsMasterNode {
+		if err := service.MigratePriceSyncUpstreams(); err != nil {
+			common.SysError(common.LogText("Failed to migrate price sync upstreams: %v", err))
+		}
+	}
 
 	// 清理旧的磁盘缓存文件
 	common.CleanupOldCacheFiles()
