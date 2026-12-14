@@ -19,24 +19,15 @@ For commercial licensing, please contact support@quantumnous.com
 import { useTranslation } from 'react-i18next'
 
 import { StatusBadge } from '@/components/status-badge'
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table'
 
 import {
   priceSyncDirectionText,
   priceSyncIssueText,
   priceSyncReasonText,
   type PriceSyncChannelRow,
-  type PriceSyncReport,
 } from './lib/upstream-price-sync'
 
-function RowStatus(props: { row: PriceSyncChannelRow }) {
+export function PriceSyncRowStatus(props: { row: PriceSyncChannelRow }) {
   const { t } = useTranslation()
   return (
     <div className='flex flex-col items-start gap-1'>
@@ -53,6 +44,18 @@ function RowStatus(props: { row: PriceSyncChannelRow }) {
 
 function RowState(props: { row: PriceSyncChannelRow }) {
   const { t } = useTranslation()
+  if (props.row.issue === 'ratio_over_limit') {
+    return (
+      <StatusBadge
+        variant='danger'
+        label={
+          props.row.status === 2
+            ? t('Ratio over limit, delisted')
+            : t('Ratio over limit, delisting pending')
+        }
+      />
+    )
+  }
   if (props.row.state === 'skipped') {
     return (
       <StatusBadge
@@ -73,13 +76,16 @@ function RowState(props: { row: PriceSyncChannelRow }) {
       />
     )
   }
+  if (props.row.status != null && props.row.status !== 1) {
+    return <StatusBadge variant='warning' label={t('Disabled')} />
+  }
   if (props.row.state === 'pending') {
     return <StatusBadge variant='warning' label={t('Changes pending')} />
   }
   return <StatusBadge variant='success' label={t('In step')} />
 }
 
-function RowChanges(props: { row: PriceSyncChannelRow }) {
+export function PriceSyncRowChanges(props: { row: PriceSyncChannelRow }) {
   const { t } = useTranslation()
   const row = props.row
   const lines: string[] = []
@@ -141,64 +147,5 @@ function RowChanges(props: { row: PriceSyncChannelRow }) {
         </li>
       ))}
     </ul>
-  )
-}
-
-function ratioText(row: PriceSyncChannelRow) {
-  if (row.ratio === null) return '-'
-  const current = row.ratio.current === null ? '-' : String(row.ratio.current)
-  return row.ratio.current === row.ratio.target
-    ? current
-    : `${current} → ${row.ratio.target}`
-}
-
-export function UpstreamPriceSyncChannels(props: { report: PriceSyncReport }) {
-  const { t } = useTranslation()
-  const rows = props.report.channels
-  return (
-    <div className='flex flex-col gap-2'>
-      {rows.length > 0 && (
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>{t('Channel')}</TableHead>
-              <TableHead>{t('Group')}</TableHead>
-              <TableHead>{t('Group ratio')}</TableHead>
-              <TableHead>{t('Status')}</TableHead>
-              <TableHead>{t('Pending changes')}</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {rows.map((row) => (
-              <TableRow key={row.channel_id}>
-                <TableCell className='align-top'>
-                  #{row.channel_id} {row.name}
-                </TableCell>
-                <TableCell className='align-top'>
-                  {row.group}
-                  <div className='text-muted-foreground text-xs'>
-                    {t('Upstream: {{group}}', { group: row.upstream_group })}
-                  </div>
-                </TableCell>
-                <TableCell className='align-top'>
-                  {ratioText(row)}
-                  {row.ratio && (
-                    <div className='text-muted-foreground text-xs'>
-                      {t('Upstream cost: {{cost}}', { cost: row.ratio.cost })}
-                    </div>
-                  )}
-                </TableCell>
-                <TableCell className='align-top'>
-                  <RowStatus row={row} />
-                </TableCell>
-                <TableCell className='max-w-96 align-top text-sm whitespace-normal'>
-                  <RowChanges row={row} />
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      )}
-    </div>
   )
 }

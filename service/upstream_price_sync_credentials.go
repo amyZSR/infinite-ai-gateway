@@ -513,8 +513,24 @@ func RotatePriceSyncTokenIfDue(now time.Time) (PriceSyncTokenChange, error) {
 	priceSyncCredentialsMu.Lock()
 	defer priceSyncCredentialsMu.Unlock()
 	credentials, err := readPriceSyncCredentials(dir)
-	if err != nil || credentials.TokenID == 0 {
+	if err != nil {
 		return PriceSyncTokenChange{}, err
+	}
+	if credentials.TokenID == 0 {
+		// A configured upstream and a dedicated credentials mount opt this
+		// installation in. A subsequently revoked token retains its file ID.
+		if len(operation_setting.UpstreamPriceSyncUpstreams()) == 0 {
+			return PriceSyncTokenChange{}, nil
+		}
+		var owner model.User
+		err := model.DB.Select("id").Where("role = ? AND status = ?", common.RoleRootUser, common.UserStatusEnabled).First(&owner).Error
+		if err != nil {
+			return PriceSyncTokenChange{}, err
+		}
+		if _, err := NormalizeAccessTokenScopes(owner.Id, common.RoleRootUser, PriceSyncTokenScopes); err != nil {
+			return PriceSyncTokenChange{}, err
+		}
+		return replacePriceSyncToken(dir, credentials, owner.Id)
 	}
 	if now.Unix() < credentials.TokenCreatedAt+int64(priceSyncTokenRotateAge/time.Second) {
 		return PriceSyncTokenChange{}, nil
@@ -527,12 +543,12 @@ func RotatePriceSyncTokenIfDue(now time.Time) (PriceSyncTokenChange, error) {
 		return PriceSyncTokenChange{}, err
 	}
 	if owner.Status != common.UserStatusEnabled || owner.Role < common.RoleRootUser {
-		return PriceSyncTokenChange{}, fmt.Errorf("the owner of the price sync token (user %d) is no longer an enabled root user; generate a new token in the console", owner.Id)
+		return PriceSyncTokenChange{}, fmt.Errorf("the owner of the price sync token (user %d) is no longer an enabled root user", owner.Id)
 	}
 	return replacePriceSyncToken(dir, credentials, owner.Id)
 }
 
-// RunPriceSyncTokenRotation checks every hour whether the service's token is
+// RunPriceSyncTokenRotation checks every minute whether the service's token is
 // due for replacement. It runs on the master node only; the credentials
 // directory belongs to that node.
 func RunPriceSyncTokenRotation() {
@@ -546,7 +562,7 @@ func RunPriceSyncTokenRotation() {
 		} else if change.Token != nil {
 			recordPriceSyncTokenRotation(change)
 		}
-		time.Sleep(time.Hour)
+		time.Sleep(time.Minute)
 	}
 }
 

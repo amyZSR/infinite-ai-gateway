@@ -111,4 +111,19 @@ func TestBuildModelSquareOrder(t *testing.T) {
 	encoded, err := common.Marshal(BuildModelSquareOrder(pricing))
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"recommended":["beta","Kappa","gamma","delta"],"requests":["beta","Kappa","gamma","delta"],"tokens":["Kappa","gamma","beta"]}`, string(encoded))
+
+	key := operation_setting.UpstreamPriceSyncReportOptionKey
+	common.OptionMapRWMutex.Lock()
+	previousOptions := common.OptionMap
+	common.OptionMap = map[string]string{key: `{"recent_models":["zeta","retired","beta","zeta"]}`}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptions
+		common.OptionMapRWMutex.Unlock()
+	})
+	assert.Equal(t, ModelSquareOrder{
+		Recommended: []string{"zeta", "beta", "Kappa", "gamma", "delta"},
+		Requests:    requests, Tokens: tokens,
+	}, BuildModelSquareOrder(pricing))
 }

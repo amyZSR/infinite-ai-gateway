@@ -30,14 +30,15 @@ import {
   priceSyncCommandResultText,
   priceSyncHistoryText,
   type PriceSyncReport,
+  type PriceSyncUpstream,
 } from './lib/upstream-price-sync'
 import { UpstreamPriceSyncAdmission } from './upstream-price-sync-admission'
-import { UpstreamPriceSyncChannels } from './upstream-price-sync-channels'
 
 const HISTORY_SHOWN = 10
 
 type UpstreamPriceSyncReportProps = {
   report: PriceSyncReport | null
+  upstreams: PriceSyncUpstream[]
   enabled: boolean
   commands: ReturnType<typeof usePriceSyncCommand>
 }
@@ -83,17 +84,6 @@ export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
               {t(
                 'No report yet. Once the price sync service of the deploy kit runs with its token, it reports here within a minute.'
               )}
-            </p>
-          )}
-          {report?.notify && (
-            <p className='text-muted-foreground text-sm'>
-              {report.notify.ready
-                ? t('Email notices: on, {{queued}} waiting', {
-                    queued: report.notify.queued,
-                  })
-                : t('Email notices: off or not set up')}
-              {report.notify.last_error &&
-                ` · ${t('Last email failed: {{message}}', { message: report.notify.last_error })}`}
             </p>
           )}
 
@@ -173,22 +163,17 @@ export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
         </div>
       </SettingsCard>
 
-      {report && report.upstreams.length > 0 && (
-        <SettingsCard
-          title={t('Upstream groups')}
-          description={t(
-            'For each group of each upstream: whether it is resold here, and why not.'
-          )}
-          className='shadow-none'
-        >
-          <UpstreamPriceSyncAdmission report={report} />
-        </SettingsCard>
-      )}
-      {report && report.channels.length > 0 && (
-        <SettingsCard title={t('Channel status')} className='shadow-none'>
-          <UpstreamPriceSyncChannels report={report} />
-        </SettingsCard>
-      )}
+      {report &&
+        (report.upstreams.length > 0 ||
+          report.channels.length > 0 ||
+          props.upstreams.length > 0) && (
+          <SettingsCard title={t('Upstream groups')} className='shadow-none'>
+            <UpstreamPriceSyncAdmission
+              report={report}
+              upstreams={props.upstreams}
+            />
+          </SettingsCard>
+        )}
       {report && report.history.length > 0 && (
         <SettingsCard title={t('Recent changes')} className='shadow-none'>
           <ul className='text-muted-foreground text-sm'>

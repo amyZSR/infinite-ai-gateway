@@ -33,26 +33,26 @@ export function UpstreamPriceSyncRules(props: UpstreamPriceSyncRulesProps) {
   const { t } = useTranslation()
   return (
     <>
-      <SettingsCard title={t('Markup and margin')} className='shadow-none'>
+      <SettingsCard title={t('Markup and ratio limit')} className='shadow-none'>
         <SettingsFormGrid>
           <PriceSyncNumberField
             form={props.form}
             name='default_markup'
             label={t('Default markup')}
             description={t(
-              'For synced channels that set no markup, including the channels the service creates.'
+              'Used when no upstream or legacy channel markup is set.'
             )}
-            step='0.01'
+            step='any'
             min={1}
           />
           <PriceSyncNumberField
             form={props.form}
-            name='min_margin'
-            label={t('Minimum margin')}
+            name='max_ratio'
+            label={t('Default ratio limit')}
             description={t(
-              'Every markup must be at least 1 plus this, so 0.05 keeps 5% above the upstream cost. Markups that would not keep it cannot be saved.'
+              'Groups above the limit are delisted and reported. 0 means no limit.'
             )}
-            step='0.01'
+            step='any'
           />
         </SettingsFormGrid>
       </SettingsCard>

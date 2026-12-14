@@ -57,6 +57,7 @@ import {
   type PriceSyncSettings,
   type PriceSyncUpstream,
 } from './lib/upstream-price-sync'
+import { UpstreamPriceSyncTemplate } from './upstream-price-sync-template'
 
 // A new upstream gets an id that stays: its token and its synced channels
 // refer to it. getRandomValues works on consoles served over plain http,
@@ -72,6 +73,8 @@ function newUpstream(): PriceSyncUpstream {
     user_id: 0,
     group_prefix: '',
     excluded_groups: '',
+    markup: null,
+    max_ratio: null,
   }
 }
 
@@ -157,6 +160,69 @@ export function UpstreamPriceSyncUpstreams(
                 </div>
                 <CollapsibleContent className='flex flex-col gap-4 border-t p-4'>
                   <SettingsFormGrid>
+                    <FormField
+                      control={props.form.control}
+                      name={`upstreams.${index}.markup`}
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>{t('Markup')}</FormLabel>
+                          <FormControl>
+                            <Input
+                              {...field}
+                              type='number'
+                              min={1}
+                              max={10}
+                              step='any'
+                              placeholder={t('Default')}
+                              value={field.value ?? ''}
+                              onChange={(event) =>
+                                field.onChange(
+                                  event.target.value === ''
+                                    ? null
+                                    : Number(event.target.value)
+                                )
+                              }
+                            />
+                          </FormControl>
+                          <FormDescription>
+                            {t('Leave blank to inherit the default markup.')}
+                          </FormDescription>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={props.form.control}
+                      name={`upstreams.${index}.max_ratio`}
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>{t('Ratio limit')}</FormLabel>
+                          <FormControl>
+                            <Input
+                              {...field}
+                              type='number'
+                              min={0}
+                              step='any'
+                              placeholder={t('Default')}
+                              value={field.value ?? ''}
+                              onChange={(event) =>
+                                field.onChange(
+                                  event.target.value === ''
+                                    ? null
+                                    : Number(event.target.value)
+                                )
+                              }
+                            />
+                          </FormControl>
+                          <FormDescription>
+                            {t(
+                              'Leave blank to inherit the default ratio limit. 0 means no limit.'
+                            )}
+                          </FormDescription>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
                     <div className='flex flex-col gap-2'>
                       <Label htmlFor={`price-sync-token-${upstream.id}`}>
                         {t('Access token of {{name}}', {
@@ -328,6 +394,34 @@ export function UpstreamPriceSyncUpstreams(
                       )}
                     />
                   </SettingsFormGrid>
+                  <Collapsible
+                    onOpenChange={(open) => {
+                      if (
+                        open &&
+                        !props.form.getValues(`upstreams.${index}.auto_channel`)
+                      ) {
+                        props.form.setValue(`upstreams.${index}.auto_channel`, {
+                          ...props.form.getValues('auto_channel'),
+                        })
+                      }
+                    }}
+                  >
+                    <CollapsibleTrigger
+                      render={
+                        <Button type='button' variant='outline' size='sm' />
+                      }
+                    >
+                      {t('New channels')}
+                    </CollapsibleTrigger>
+                    <CollapsibleContent className='pt-3'>
+                      {upstream.auto_channel && (
+                        <UpstreamPriceSyncTemplate
+                          form={props.form}
+                          index={index}
+                        />
+                      )}
+                    </CollapsibleContent>
+                  </Collapsible>
                   <div>
                     <Button
                       type='button'
@@ -360,6 +454,12 @@ export function UpstreamPriceSyncUpstreams(
           if (removing === null) return
           const id = props.form.getValues(`upstreams.${removing}.id`)
           props.onTokenChange(id, '')
+          props.form.setValue(
+            'channels',
+            props.form
+              .getValues('channels')
+              .filter((binding) => binding.upstream_id !== id)
+          )
           rows.remove(removing)
           setRemoving(null)
         }}

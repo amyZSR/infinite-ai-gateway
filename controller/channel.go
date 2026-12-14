@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
@@ -1207,7 +1208,8 @@ type PatchChannel struct {
 }
 
 type ChannelStatusRequest struct {
-	Status int `json:"status"`
+	Status              int  `json:"status"`
+	PriceSyncRatioLimit bool `json:"price_sync_ratio_limit"`
 }
 
 type ChannelStatusBatchRequest struct {
@@ -1499,22 +1501,36 @@ func UpdateChannelStatus(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	changed := model.UpdateChannelStatus(id, "", req.Status, "manual operation")
+	var changed bool
+	status := req.Status
+	if req.PriceSyncRatioLimit {
+		if !middleware.PriceSyncWriteLocked(c) {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+		status, changed = model.UpdatePriceSyncCapStatus(id, req.Status)
+	} else {
+		changed = model.UpdateChannelStatus(id, "", req.Status, "manual operation")
+	}
 	if changed {
 		model.InitChannelCache()
-		if req.Status != common.ChannelStatusEnabled {
+		if status != common.ChannelStatusEnabled {
 			closeActiveChannelWebSockets([]int{id})
 		}
 	}
 	recordManageAudit(c, "channel.status_update", map[string]any{
 		"id":      id,
-		"status":  req.Status,
+		"status":  status,
 		"changed": changed,
 	})
+	var result any = changed
+	if req.PriceSyncRatioLimit {
+		result = gin.H{"changed": changed, "status": status}
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    changed,
+		"data":    result,
 	})
 }
 

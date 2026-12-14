@@ -352,7 +352,11 @@ func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
 }
 
 func UpdateAbilityStatus(channelId int, status bool) error {
-	return DB.Model(&Ability{}).Where("channel_id = ?", channelId).Select("enabled").Update("enabled", status).Error
+	return updateAbilityStatus(DB, channelId, status)
+}
+
+func updateAbilityStatus(db *gorm.DB, channelID int, status bool) error {
+	return db.Model(&Ability{}).Where("channel_id = ?", channelID).Select("enabled").Update("enabled", status).Error
 }
 
 func UpdateAbilityStatusByTag(tag string, status bool) error {

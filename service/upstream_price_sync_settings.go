@@ -22,9 +22,13 @@ const priceSyncLegacyUpstreamsMigrated = "upstream_price_sync.legacy_upstreams_m
 var ErrPriceSyncUpstreamsChanged = errors.New("price sync upstreams changed")
 
 type PriceSyncUpstreamsUpdate struct {
-	Expected  []operation_setting.UpstreamPriceSyncUpstream `json:"expected"`
-	Upstreams []operation_setting.UpstreamPriceSyncUpstream `json:"upstreams"`
-	Tokens    map[string]string                             `json:"upstream_tokens"`
+	Expected         []operation_setting.UpstreamPriceSyncUpstream `json:"expected"`
+	Upstreams        []operation_setting.UpstreamPriceSyncUpstream `json:"upstreams"`
+	Tokens           map[string]string                             `json:"upstream_tokens"`
+	ExpectedChannels *[]operation_setting.UpstreamPriceSyncChannel `json:"expected_channels"`
+	Channels         *[]operation_setting.UpstreamPriceSyncChannel `json:"channels"`
+	DefaultMarkup    *float64                                      `json:"default_markup"`
+	MaxRatio         *float64                                      `json:"max_ratio"`
 }
 
 // UpdatePriceSyncUpstreams keeps removed upstreams from being rediscovered
@@ -57,7 +61,12 @@ func UpdatePriceSyncUpstreams(update PriceSyncUpstreamsUpdate) (PriceSyncCredent
 	}
 	removedIDs := make(map[string]bool)
 	removedURLs := make(map[string]bool)
-	for _, upstream := range current {
+	before := current
+	if update.Channels != nil && samePriceSyncUpstreams(current, update.Upstreams) {
+		// A retry may report the pre-save state after a response was lost.
+		before = update.Expected
+	}
+	for _, upstream := range before {
 		if _, retained := newURLs[upstream.ID]; !retained {
 			removedIDs[upstream.ID] = true
 			removedURLs[upstream.BaseURL] = true
@@ -65,8 +74,18 @@ func UpdatePriceSyncUpstreams(update PriceSyncUpstreamsUpdate) (PriceSyncCredent
 	}
 
 	options := map[string]string{key: string(value)}
-	if len(removedIDs) > 0 {
-		channels := operation_setting.UpstreamPriceSyncChannels()
+	if update.DefaultMarkup != nil {
+		options[operation_setting.UpstreamPriceSyncDefaultMarkupOptionKey] = strconv.FormatFloat(*update.DefaultMarkup, 'g', -1, 64)
+	}
+	if update.MaxRatio != nil {
+		options[operation_setting.UpstreamPriceSyncMaxRatioOptionKey] = strconv.FormatFloat(*update.MaxRatio, 'g', -1, 64)
+	}
+	if len(removedIDs) > 0 || update.Channels != nil {
+		currentChannels := operation_setting.UpstreamPriceSyncChannels()
+		channels := slices.Clone(currentChannels)
+		if update.Channels != nil {
+			channels = slices.Clone(*update.Channels)
+		}
 		addresses, err := legacyPriceSyncChannelAddresses(channels)
 		if err != nil {
 			return PriceSyncCredentialsStatus{}, err
@@ -77,9 +96,18 @@ func UpdatePriceSyncUpstreams(update PriceSyncUpstreamsUpdate) (PriceSyncCredent
 		if channels == nil {
 			channels = []operation_setting.UpstreamPriceSyncChannel{}
 		}
+		if update.Channels != nil && (update.ExpectedChannels == nil ||
+			(!slices.Equal(currentChannels, *update.ExpectedChannels) && !slices.Equal(currentChannels, channels))) {
+			return PriceSyncCredentialsStatus{}, ErrPriceSyncUpstreamsChanged
+		}
 		channelValue, err := common.Marshal(channels)
 		if err != nil {
 			return PriceSyncCredentialsStatus{}, err
+		}
+		if update.Channels != nil {
+			if err := ValidatePriceSyncBindings(update.Upstreams, string(channelValue)); err != nil {
+				return PriceSyncCredentialsStatus{}, err
+			}
 		}
 		options[operation_setting.UpstreamPriceSyncChannelsOptionKey] = string(channelValue)
 	}
@@ -142,12 +170,72 @@ func UpdatePriceSyncUpstreams(update PriceSyncUpstreamsUpdate) (PriceSyncCredent
 	return priceSyncStatus(credentials), nil
 }
 
+// ValidatePriceSyncBindings checks the channel's actual downstream group
+// and address, including legacy address-based bindings.
+func ValidatePriceSyncBindings(upstreams []operation_setting.UpstreamPriceSyncUpstream, value string) error {
+	if err := operation_setting.ValidateUpstreamPriceSyncOption(operation_setting.UpstreamPriceSyncChannelsOptionKey, value); err != nil {
+		return err
+	}
+	var bindings []operation_setting.UpstreamPriceSyncChannel
+	if err := common.UnmarshalJsonStr(value, &bindings); err != nil || len(bindings) == 0 {
+		return err
+	}
+	ids := make([]int, 0, len(bindings))
+	for _, binding := range bindings {
+		ids = append(ids, binding.ChannelID)
+	}
+	var channels []model.Channel
+	if err := model.DB.Select("id", "base_url", "group").Find(&channels, ids).Error; err != nil {
+		return err
+	}
+	channelsByID := make(map[int]model.Channel, len(channels))
+	for _, channel := range channels {
+		channelsByID[channel.Id] = channel
+	}
+	addressesByID := make(map[string]string, len(upstreams))
+	for _, upstream := range upstreams {
+		addressesByID[upstream.ID] = upstream.BaseURL
+	}
+	type upstreamGroup struct{ address, group string }
+	sources := make(map[upstreamGroup]bool, len(bindings))
+	targets := make(map[string]bool, len(bindings))
+	for _, binding := range bindings {
+		channel := channelsByID[binding.ChannelID]
+		groups := channel.GetGroups()
+		params := map[string]any{"id": binding.ChannelID}
+		if len(groups) != 1 || groups[0] == "" {
+			return common.NewMessage("Channel {{id}} must belong to exactly one downstream group", params)
+		}
+		if channel.BaseURL == nil {
+			return common.NewMessage("Channel {{id}} must use the address of its upstream", params)
+		}
+		address := strings.TrimRight(strings.TrimSpace(*channel.BaseURL), "/")
+		if address == "" || (binding.UpstreamID != "" && addressesByID[binding.UpstreamID] != address) {
+			return common.NewMessage("Channel {{id}} must use the address of its upstream", params)
+		}
+		source := upstreamGroup{address, binding.UpstreamGroup}
+		if sources[source] || targets[groups[0]] {
+			return common.NewMessage("Each upstream group and downstream group can have only one synced channel")
+		}
+		sources[source], targets[groups[0]] = true, true
+	}
+	return nil
+}
+
 func samePriceSyncUpstreams(a, b []operation_setting.UpstreamPriceSyncUpstream) bool {
 	return slices.EqualFunc(a, b, func(first, second operation_setting.UpstreamPriceSyncUpstream) bool {
 		if !slices.Equal(first.ExcludedGroups, second.ExcludedGroups) {
 			return false
 		}
 		first.ExcludedGroups, second.ExcludedGroups = nil, nil
+		if first.AutoChannel != nil && second.AutoChannel != nil {
+			if !maps.Equal(first.AutoChannel.GroupTypes, second.AutoChannel.GroupTypes) {
+				return false
+			}
+			firstTemplate, secondTemplate := *first.AutoChannel, *second.AutoChannel
+			firstTemplate.GroupTypes, secondTemplate.GroupTypes = nil, nil
+			first.AutoChannel, second.AutoChannel = &firstTemplate, &secondTemplate
+		}
 		return reflect.DeepEqual(first, second)
 	})
 }

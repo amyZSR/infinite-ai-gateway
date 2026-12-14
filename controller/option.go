@@ -430,7 +430,18 @@ func UpdateOption(c *gin.Context) {
 		operation_setting.UpstreamPriceSyncConfigWrites.Lock()
 		defer operation_setting.UpstreamPriceSyncConfigWrites.Unlock()
 	}
-	err = model.UpdateOption(option.Key, option.Value.(string))
+	if option.Key == operation_setting.UpstreamPriceSyncChannelsOptionKey {
+		if err := service.ValidatePriceSyncBindings(operation_setting.UpstreamPriceSyncUpstreams(), option.Value.(string)); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+	switch option.Key {
+	case operation_setting.UpstreamPriceSyncChannelsOptionKey, operation_setting.UpstreamPriceSyncReportOptionKey:
+		err = model.UpdateOptionsBulk(map[string]string{option.Key: option.Value.(string)})
+	default:
+		err = model.UpdateOption(option.Key, option.Value.(string))
+	}
 	if err != nil {
 		if errors.Is(err, system_setting.ErrPasskeyRPIDInvalid) {
 			writeSecurityOperationError(c, err)

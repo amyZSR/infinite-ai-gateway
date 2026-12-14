@@ -27,8 +27,11 @@ type modelUsageCacheItem struct {
 }
 
 var (
-	modelUsageCacheMu sync.Mutex
-	modelUsageCache   = map[int]modelUsageCacheItem{}
+	modelUsageCacheMu      sync.Mutex
+	modelUsageCache        = map[int]modelUsageCacheItem{}
+	modelSquareSyncOrderMu sync.Mutex
+	modelSquareSyncReport  string
+	modelSquareSyncOrder   []string
 )
 
 // GetModelUsageTotals returns each model's usage over the last days, cached
@@ -75,26 +78,43 @@ func BuildModelSquareOrder(pricing []model.Pricing) ModelSquareOrder {
 	if setting.SortMetric == operation_setting.ModelSquareMetricRequests {
 		byMetric = order.Requests
 	}
-	if setting.SortMode == operation_setting.ModelSquareSortUsage {
-		order.Recommended = byMetric
-		return order
-	}
-
 	order.Recommended = make([]string, 0, len(setting.SortModels))
-	for _, name := range setting.SortModels {
-		if _, ok := listed[name]; ok && !slices.Contains(order.Recommended, name) {
-			order.Recommended = append(order.Recommended, name)
-		}
-	}
-	if setting.SortMode == operation_setting.ModelSquareSortMixed {
-		pinned := len(order.Recommended)
-		for _, name := range byMetric {
-			if !slices.Contains(order.Recommended[:pinned], name) {
+	recommended := make(map[string]bool)
+	appendListed := func(names []string) {
+		for _, name := range names {
+			if _, ok := listed[name]; ok && !recommended[name] {
 				order.Recommended = append(order.Recommended, name)
+				recommended[name] = true
 			}
 		}
 	}
+	appendListed(recentSyncedModelOrder())
+	if setting.SortMode != operation_setting.ModelSquareSortUsage {
+		appendListed(setting.SortModels)
+	}
+	if setting.SortMode == operation_setting.ModelSquareSortUsage || setting.SortMode == operation_setting.ModelSquareSortMixed {
+		appendListed(byMetric)
+	}
 	return order
+}
+
+func recentSyncedModelOrder() []string {
+	common.OptionMapRWMutex.RLock()
+	raw := common.OptionMap[operation_setting.UpstreamPriceSyncReportOptionKey]
+	common.OptionMapRWMutex.RUnlock()
+	modelSquareSyncOrderMu.Lock()
+	defer modelSquareSyncOrderMu.Unlock()
+	if raw != modelSquareSyncReport {
+		var report struct {
+			RecentModels []string `json:"recent_models"`
+		}
+		modelSquareSyncOrder = nil
+		if common.UnmarshalJsonStr(raw, &report) == nil {
+			modelSquareSyncOrder = report.RecentModels[:min(100, len(report.RecentModels))]
+		}
+		modelSquareSyncReport = raw
+	}
+	return modelSquareSyncOrder
 }
 
 // modelNamesByUsage lists the listed models that have usage of the metric,

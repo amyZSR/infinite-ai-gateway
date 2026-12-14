@@ -47,6 +47,7 @@ const groupTypesExample = JSON.stringify({ Midjourney: 5 }, null, 2)
 
 type UpstreamPriceSyncTemplateProps = {
   form: UseFormReturn<PriceSyncSettings>
+  index: number
 }
 
 // UpstreamPriceSyncTemplate sets up the channels the service creates and the
@@ -55,6 +56,7 @@ export function UpstreamPriceSyncTemplate(
   props: UpstreamPriceSyncTemplateProps
 ) {
   const { t } = useTranslation()
+  const template = `upstreams.${props.index}.auto_channel` as const
   const typeItems = CHANNEL_TYPE_OPTIONS.map((option) => ({
     value: String(option.value),
     label: `${option.label} (${option.value})`,
@@ -65,7 +67,7 @@ export function UpstreamPriceSyncTemplate(
       <SettingsFormGrid>
         <FormField
           control={props.form.control}
-          name='auto_channel.type'
+          name={`${template}.type`}
           render={({ field }) => (
             <FormItem>
               <FormLabel>{t('Channel type')}</FormLabel>
@@ -98,7 +100,7 @@ export function UpstreamPriceSyncTemplate(
         />
         <PriceSyncNumberField
           form={props.form}
-          name='auto_channel.relay_key_daily_usd'
+          name={`${template}.relay_key_daily_usd`}
           label={t('Daily limit of each relay key (USD)')}
           description={t(
             'What each relay key may spend upstream per day; the service sets it back every day and alerts when little is left. A leaked key can spend no more. 0 leaves the keys unlimited.'
@@ -107,19 +109,19 @@ export function UpstreamPriceSyncTemplate(
         />
         <PriceSyncNumberField
           form={props.form}
-          name='auto_channel.priority'
+          name={`${template}.priority`}
           label={t('Priority')}
           description={t('The priority of new channels.')}
         />
         <PriceSyncNumberField
           form={props.form}
-          name='auto_channel.weight'
+          name={`${template}.weight`}
           label={t('Weight')}
           description={t('The weight of new channels, 0 to 10000.')}
         />
         <FormField
           control={props.form.control}
-          name='auto_channel.token_prefix'
+          name={`${template}.token_prefix`}
           render={({ field }) => (
             <FormItem>
               <FormLabel>{t('Relay key name prefix')}</FormLabel>
@@ -137,13 +139,13 @@ export function UpstreamPriceSyncTemplate(
         />
         <FormField
           control={props.form.control}
-          name='auto_channel.group_types'
+          name={`${template}.group_types`}
           render={({ field }) => (
             <FormItem>
               <FormLabel>{t('Channel type by upstream group')}</FormLabel>
               <FormControl>
                 <JsonCodeEditor
-                  value={field.value}
+                  value={field.value ?? ''}
                   onChange={(value) => field.onChange(value)}
                   name={field.name}
                   onBlur={field.onBlur}

@@ -31,11 +31,18 @@ import {
 
 import {
   priceSyncAdmissionText,
+  priceSyncRatioText,
   upstreamStateText,
   type PriceSyncAdmission,
+  type PriceSyncChannelRow,
   type PriceSyncReport,
+  type PriceSyncUpstream,
   type PriceSyncUpstreamState,
 } from './lib/upstream-price-sync'
+import {
+  PriceSyncRowChanges,
+  PriceSyncRowStatus,
+} from './upstream-price-sync-channels'
 
 const STATE_VARIANT: Record<
   PriceSyncAdmission['state'],
@@ -65,6 +72,7 @@ function tokenText(t: TFunction, upstream: PriceSyncUpstreamState) {
 
 type UpstreamPriceSyncAdmissionProps = {
   report: PriceSyncReport
+  upstreams: PriceSyncUpstream[]
 }
 
 // UpstreamPriceSyncAdmission shows each upstream's state and, group by group,
@@ -73,79 +81,158 @@ export function UpstreamPriceSyncAdmission(
   props: UpstreamPriceSyncAdmissionProps
 ) {
   const { t } = useTranslation()
-  if (props.report.upstreams.length === 0) return null
+  const sources = new Map<
+    string,
+    {
+      name: string
+      url: string
+      report?: PriceSyncUpstreamState
+      disabled?: boolean
+    }
+  >()
+  for (const upstream of props.upstreams) {
+    sources.set(upstream.id, {
+      name: upstream.name,
+      url: upstream.base_url,
+      disabled: !upstream.enabled,
+    })
+  }
+  for (const upstream of props.report.upstreams) {
+    sources.set(upstream.id ?? upstream.url, {
+      name: upstream.name ?? upstream.url,
+      url: upstream.url,
+      report: upstream,
+    })
+  }
+  const bindings = new Map<string, PriceSyncChannelRow[]>()
+  for (const row of props.report.channels) {
+    const source = row.upstream_id ?? row.upstream_url ?? ''
+    if (!sources.has(source)) {
+      sources.set(source, {
+        name: row.upstream_url || t('Unassigned upstream'),
+        url: row.upstream_url ?? '',
+      })
+    }
+    const rows = bindings.get(source) ?? []
+    rows.push(row)
+    bindings.set(source, rows)
+  }
   return (
     <div className='flex flex-col gap-4'>
-      {props.report.upstreams.map((upstream) => {
+      {[...sources].map(([id, source]) => {
+        const upstream = source.report
         const groups = props.report.admission.filter(
-          (entry) => entry.url === upstream.url
+          (entry) => (entry.upstream_id ?? entry.url) === id
         )
+        const rows = bindings.get(id) ?? []
+        const byChannel = new Map(rows.map((row) => [row.channel_id, row]))
+        const shown = new Set(groups.map((entry) => entry.channel_id))
+        const entries = [
+          ...groups.map((entry) => ({
+            entry,
+            row:
+              entry.channel_id === null
+                ? undefined
+                : byChannel.get(entry.channel_id),
+          })),
+          ...rows
+            .filter((row) => !shown.has(row.channel_id))
+            .map((row) => ({ entry: undefined, row })),
+        ]
         const keys = props.report.relay_keys.filter(
-          (key) => key.url === upstream.url
+          (key) => key.url === source.url
         )
-        const accountRead = upstream.has_token && upstream.ok
         return (
-          <div key={upstream.url} className='flex flex-col gap-2'>
+          <div key={id} className='flex flex-col gap-2'>
             <div className='flex flex-wrap items-center gap-2 text-sm'>
-              <span className='font-medium'>
-                {upstream.name ?? upstream.url}
-              </span>
-              <StatusBadge
-                variant={upstream.ok ? 'success' : 'danger'}
-                label={upstreamStateText(t, upstream)}
-              />
-              <StatusBadge
-                variant={accountRead ? 'info' : 'neutral'}
-                label={tokenText(t, upstream)}
-              />
+              <span className='font-medium'>{source.name}</span>
+              {source.disabled && (
+                <StatusBadge variant='neutral' label={t('Disabled')} />
+              )}
+              {upstream && (
+                <>
+                  <StatusBadge
+                    variant={upstream.ok ? 'success' : 'danger'}
+                    label={upstreamStateText(t, upstream)}
+                  />
+                  <StatusBadge
+                    variant={
+                      upstream.has_token && upstream.ok ? 'info' : 'neutral'
+                    }
+                    label={tokenText(t, upstream)}
+                  />
+                </>
+              )}
             </div>
-            {!upstream.ok && upstream.message && (
+            {upstream && !upstream.ok && upstream.message && (
               <p className='text-muted-foreground text-sm'>
                 {upstream.message}
               </p>
             )}
-            {groups.length > 0 && (
+            {entries.length > 0 && (
               <Table>
                 <TableHeader>
                   <TableRow>
                     <TableHead>{t('Upstream group')}</TableHead>
+                    <TableHead>{t('Downstream group')}</TableHead>
+                    <TableHead>{t('Channel')}</TableHead>
                     <TableHead>{t('Models')}</TableHead>
                     <TableHead>{t('Upstream cost')}</TableHead>
                     <TableHead>{t('Group ratio here')}</TableHead>
                     <TableHead>{t('Status')}</TableHead>
+                    <TableHead>{t('Changes')}</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {groups.map((entry) => (
-                    <TableRow key={entry.group}>
+                  {entries.map(({ entry, row }) => (
+                    <TableRow
+                      key={
+                        row
+                          ? `channel-${row.channel_id}`
+                          : `group-${entry?.group}`
+                      }
+                    >
                       <TableCell>
-                        {entry.group}
-                        {entry.downstream_group !== entry.group && (
-                          <div className='text-muted-foreground text-xs'>
-                            {t('Here: {{group}}', {
-                              group: entry.downstream_group,
-                            })}
-                          </div>
+                        {entry?.group ?? row?.upstream_group}
+                      </TableCell>
+                      <TableCell>
+                        {row?.group || entry?.downstream_group || '-'}
+                      </TableCell>
+                      <TableCell>
+                        {(row?.channel_id ?? entry?.channel_id)
+                          ? `#${row?.channel_id ?? entry?.channel_id} ${row?.name ?? ''}`.trimEnd()
+                          : '-'}
+                      </TableCell>
+                      <TableCell>
+                        {entry
+                          ? t('{{priceable}} of {{models}} can be priced', {
+                              priceable: entry.priceable,
+                              models: entry.models,
+                            })
+                          : '-'}
+                      </TableCell>
+                      <TableCell>
+                        {row?.ratio?.cost ?? entry?.cost ?? '-'}
+                      </TableCell>
+                      <TableCell>
+                        {row?.ratio
+                          ? priceSyncRatioText(row)
+                          : (entry?.target ?? '-')}
+                      </TableCell>
+                      <TableCell>
+                        {row ? (
+                          <PriceSyncRowStatus row={row} />
+                        ) : (
+                          entry && (
+                            <StatusBadge
+                              variant={STATE_VARIANT[entry.state] ?? 'neutral'}
+                              label={priceSyncAdmissionText(t, entry)}
+                            />
+                          )
                         )}
                       </TableCell>
                       <TableCell>
-                        {t('{{priceable}} of {{models}} can be priced', {
-                          priceable: entry.priceable,
-                          models: entry.models,
-                        })}
-                      </TableCell>
-                      <TableCell>{entry.cost}</TableCell>
-                      <TableCell>{entry.target}</TableCell>
-                      <TableCell>
-                        <StatusBadge
-                          variant={STATE_VARIANT[entry.state] ?? 'neutral'}
-                          label={priceSyncAdmissionText(t, entry)}
-                        />
-                        {entry.channel_id !== null && (
-                          <span className='text-muted-foreground ml-2 text-xs'>
-                            #{entry.channel_id}
-                          </span>
-                        )}
+                        {row && <PriceSyncRowChanges row={row} />}
                       </TableCell>
                     </TableRow>
                   ))}

@@ -27,9 +27,8 @@ import { toast } from 'sonner'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Form } from '@/components/ui/form'
 import { handleServerError } from '@/lib/handle-server-error'
-import { requireServerSuccess } from '@/lib/server-error-message'
 
-import { getSystemOptions, updatePriceSyncUpstreams } from '../api'
+import { updatePriceSyncUpstreams } from '../api'
 import { SettingsCard } from '../components/settings-card'
 import { SettingsForm } from '../components/settings-form-layout'
 import { SettingsPageFormActions } from '../components/settings-page-context'
@@ -39,20 +38,18 @@ import { useUpdateOption } from '../hooks/use-update-option'
 import {
   PRICE_SYNC_CREDENTIALS_KEY,
   PRICE_SYNC_KEYS,
+  packPriceSyncChannels,
   packPriceSyncUpstreams,
-  priceSyncSettingsFromOptions,
   priceSyncSettingsSchema,
   priceSyncUpdates,
   type PriceSyncReport,
   type PriceSyncSettings,
 } from './lib/upstream-price-sync'
-import { UpstreamPriceSyncCredentials } from './upstream-price-sync-credentials'
 import { UpstreamPriceSyncNotify } from './upstream-price-sync-notify'
 import { UpstreamPriceSyncReport } from './upstream-price-sync-report'
 import { UpstreamPriceSyncRules } from './upstream-price-sync-rules'
 import { UpstreamPriceSyncSwitches } from './upstream-price-sync-switches'
 import { UpstreamPriceSyncSyncedChannels } from './upstream-price-sync-synced-channels'
-import { UpstreamPriceSyncTemplate } from './upstream-price-sync-template'
 import { UpstreamPriceSyncUpstreams } from './upstream-price-sync-upstreams'
 
 type UpstreamPriceSyncCardProps = {
@@ -103,6 +100,12 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
     const upstreamsChanged = updates.some(
       (update) => update.key === PRICE_SYNC_KEYS.upstreams
     )
+    const bindingsChanged = updates.some(
+      (update) => update.key === PRICE_SYNC_KEYS.channels
+    )
+    const defaultMarkupChanged =
+      values.default_markup !== loaded.current.default_markup
+    const defaultLimitChanged = values.max_ratio !== loaded.current.max_ratio
     if (updates.length === 0 && Object.keys(tokens).length === 0) {
       toast.info(t('No changes to save'))
       return
@@ -110,45 +113,65 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
     setSaving(true)
     let saved = false
     try {
+      const enable = updates.find(
+        (update) =>
+          update.key === PRICE_SYNC_KEYS.enabled && update.value === true
+      )
+      const unlock = updates.find(
+        (update) =>
+          update.key === PRICE_SYNC_KEYS.locked && update.value === false
+      )
       for (const update of updates) {
-        if (update.key === PRICE_SYNC_KEYS.upstreams) continue
-        // The service adds the channels it creates to the list: an edit made
-        // on the list as it was before would drop them. Checked right before
-        // the list is written.
-        if (update.key === PRICE_SYNC_KEYS.channels) {
-          const options = requireServerSuccess(
-            await getSystemOptions({ disableDuplicate: true })
-          )
-          const stored = options.data?.find(
-            (option) => option.key === PRICE_SYNC_KEYS.channels
-          )?.value
-          const current = priceSyncSettingsFromOptions({
-            [PRICE_SYNC_KEYS.channels]: stored ?? '[]',
-          }).channels
-          if (
-            JSON.stringify(current) !== JSON.stringify(loaded.current.channels)
-          ) {
-            loaded.current = { ...loaded.current, channels: current }
-            form.setValue('channels', current)
-            toast.error(
-              t(
-                'The synced channels changed while this page was open: the service adds the channels it creates, or someone else saved them. The list now shows them as stored; make your change to it again.'
-              )
-            )
-            return
-          }
+        if (
+          update === enable ||
+          update === unlock ||
+          update.key === PRICE_SYNC_KEYS.upstreams ||
+          update.key === PRICE_SYNC_KEYS.channels ||
+          update.key === PRICE_SYNC_KEYS.default_markup ||
+          update.key === PRICE_SYNC_KEYS.max_ratio
+        ) {
+          continue
         }
         await updateOption.mutateAsync(update)
       }
-      if (upstreamsChanged || Object.keys(tokens).length > 0) {
+      if (
+        upstreamsChanged ||
+        bindingsChanged ||
+        defaultMarkupChanged ||
+        defaultLimitChanged ||
+        Object.keys(tokens).length > 0
+      ) {
         const status = await updatePriceSyncUpstreams(
           packPriceSyncUpstreams(loaded.current.upstreams),
           packPriceSyncUpstreams(values.upstreams),
-          tokens
+          tokens,
+          {
+            ...(bindingsChanged
+              ? {
+                  expected_channels: packPriceSyncChannels(
+                    loaded.current.channels
+                  ),
+                  channels: packPriceSyncChannels(values.channels),
+                }
+              : {}),
+            ...(defaultMarkupChanged
+              ? { default_markup: values.default_markup }
+              : {}),
+            ...(defaultLimitChanged ? { max_ratio: values.max_ratio } : {}),
+          }
         )
         queryClient.setQueryData(PRICE_SYNC_CREDENTIALS_KEY, status)
         setUpstreamTokens({})
+        loaded.current = {
+          ...loaded.current,
+          upstreams: values.upstreams,
+          default_markup: values.default_markup,
+          max_ratio: values.max_ratio,
+          ...(bindingsChanged ? { channels: values.channels } : {}),
+        }
       }
+      if (unlock) await updateOption.mutateAsync(unlock)
+      if (enable) await updateOption.mutateAsync(enable)
       saved = true
     } catch (error) {
       handleServerError(error, t('Failed to update setting'))
@@ -177,7 +200,7 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
           <AlertTitle>{t('The global lock is on')}</AlertTitle>
           <AlertDescription>
             {t(
-              'The service still reads the upstreams and lists what it would change, but changes nothing by itself. Apply now still writes.'
+              'The global lock pauses routine changes. Ratio limits still delist groups when changes are allowed.'
             )}
           </AlertDescription>
         </Alert>
@@ -198,25 +221,7 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
             />
           </SettingsCard>
         </SettingsForm>
-        <SettingsCard
-          title={t('Credentials of the service')}
-          description={t(
-            'They go to a file only the service reads; the console shows only their last characters.'
-          )}
-          className='shadow-none'
-        >
-          <UpstreamPriceSyncCredentials />
-        </SettingsCard>
         <SettingsForm onSubmit={submit} className='gap-y-4'>
-          <SettingsCard
-            title={t('New channels')}
-            description={t(
-              'Channels created for upstream groups are named after the upstream and the group, serve a group of the same name, and are listed in the synced channels below, where they can be locked or given their own markup.'
-            )}
-            className='shadow-none'
-          >
-            <UpstreamPriceSyncTemplate form={form} />
-          </SettingsCard>
           <SettingsCard title={t('Email notices')} className='shadow-none'>
             <UpstreamPriceSyncNotify
               report={props.report}
@@ -226,7 +231,7 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
           <SettingsCard
             title={t('Synced channels')}
             description={t(
-              "Each channel's key is a token of one upstream group, and the channel's own group gets the ratio. An empty markup uses the default markup. A locked channel keeps its models and ratio until you click Apply now; models whose upstream price cannot be copied still leave it. A ratio limit only raises an alert, 0 means no limit."
+              'Bind each upstream group to a different downstream group and channel.'
             )}
             className='shadow-none'
           >
@@ -236,6 +241,7 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
       </Form>
       <UpstreamPriceSyncReport
         report={props.report}
+        upstreams={props.defaultValues.upstreams}
         enabled={props.defaultValues.enabled}
         commands={commands}
       />

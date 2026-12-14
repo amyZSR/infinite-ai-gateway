@@ -27,6 +27,7 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 import type {
   PriceSyncCredentials,
   PriceSyncCredentialsUpdate,
+  packPriceSyncChannels,
   packPriceSyncUpstreams,
 } from './models/lib/upstream-price-sync'
 import type {
@@ -83,11 +84,17 @@ export async function updatePriceSyncCredentials(
 export async function updatePriceSyncUpstreams(
   expected: ReturnType<typeof packPriceSyncUpstreams>,
   upstreams: ReturnType<typeof packPriceSyncUpstreams>,
-  upstreamTokens: Record<string, string>
+  upstreamTokens: Record<string, string>,
+  settings?: {
+    expected_channels?: ReturnType<typeof packPriceSyncChannels>
+    channels?: ReturnType<typeof packPriceSyncChannels>
+    default_markup?: number
+    max_ratio?: number
+  }
 ) {
   const res = await api.put<PriceSyncCredentialsResponse>(
     '/api/option/price_sync/upstreams',
-    { expected, upstreams, upstream_tokens: upstreamTokens }
+    { expected, upstreams, upstream_tokens: upstreamTokens, ...settings }
   )
   return requireServerSuccess(res.data).data as PriceSyncCredentials
 }

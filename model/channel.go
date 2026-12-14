@@ -68,6 +68,7 @@ type Channel struct {
 }
 
 const ChannelStatusReasonAllKeysDisabled = "All keys are disabled"
+const ChannelStatusReasonPriceSyncCap = "price sync ratio limit"
 
 type ChannelInfo struct {
 	IsMultiKey             bool                  `json:"is_multi_key"`                        // 是否多Key模式
@@ -858,6 +859,83 @@ func hasEnabledMultiKey(keys []string, statusList map[int]int) bool {
 	return false
 }
 
+// UpdatePriceSyncCapStatus records ownership of a delisting on the channel
+// itself. Recovery only changes a channel that still has that reason.
+func UpdatePriceSyncCapStatus(channelID, status int) (int, bool) {
+	if status != common.ChannelStatusEnabled && status != common.ChannelStatusManuallyDisabled {
+		return 0, false
+	}
+	if common.MemoryCacheEnabled {
+		channelStatusLock.Lock()
+		defer channelStatusLock.Unlock()
+	}
+	pollingLock := GetChannelPollingLock(channelID)
+	pollingLock.Lock()
+	defer pollingLock.Unlock()
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		lock := sqliteChannelKeyLock(channelID)
+		lock.Lock()
+		defer lock.Unlock()
+	}
+
+	changed := false
+	actualStatus := 0
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var channel Channel
+		if err := lockForUpdate(tx).First(&channel, "id = ?", channelID).Error; err != nil {
+			return err
+		}
+		actualStatus = channel.Status
+		info := channel.GetOtherInfo()
+		if channel.Status == status {
+			return nil
+		}
+		reason := ChannelStatusReasonPriceSyncCap
+		nextStatus := status
+		if status == common.ChannelStatusEnabled {
+			if channel.Status != common.ChannelStatusManuallyDisabled || info["status_reason"] != ChannelStatusReasonPriceSyncCap {
+				return nil
+			}
+			reason = "price sync ratio limit cleared"
+			if info["price_sync_was_auto_disabled"] == true {
+				nextStatus = common.ChannelStatusAutoDisabled
+				if previous, ok := info["price_sync_previous_reason"].(string); ok {
+					reason = previous
+				}
+			}
+			delete(info, "price_sync_was_auto_disabled")
+			delete(info, "price_sync_previous_reason")
+		} else {
+			delete(info, "price_sync_was_auto_disabled")
+			delete(info, "price_sync_previous_reason")
+			if channel.Status == common.ChannelStatusAutoDisabled {
+				info["price_sync_was_auto_disabled"] = true
+				info["price_sync_previous_reason"] = info["status_reason"]
+			}
+		}
+		info["status_reason"], info["status_time"] = reason, common.GetTimestamp()
+		channel.SetOtherInfo(info)
+		if err := tx.Model(&channel).Updates(map[string]any{"status": nextStatus, "other_info": channel.OtherInfo}).Error; err != nil {
+			return err
+		}
+		if err := updateAbilityStatus(tx, channelID, nextStatus == common.ChannelStatusEnabled); err != nil {
+			return err
+		}
+		changed = true
+		actualStatus = nextStatus
+		return nil
+	})
+	if err != nil {
+		common.SysError(common.LogText("failed to update price sync cap status: channel_id=%d, error=%v", channelID, err))
+		return actualStatus, false
+	}
+	if changed {
+		CacheUpdateChannelStatus(channelID, actualStatus)
+		BumpSyncTopic(SyncTopicChannels)
+	}
+	return actualStatus, changed
+}
+
 func UpdateChannelStatus(channelId int, usingKey string, status int, reason string) (changed bool) {
 	// A status set by hand names no key and is never an automatic disable; it
 	// reaches every node within seconds. An automatic change, a disable after a
@@ -883,6 +961,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 	pollingLock.Lock()
 	defer pollingLock.Unlock()
 
+	manualDisable := usingKey == "" && status == common.ChannelStatusManuallyDisabled
 	if common.MemoryCacheEnabled {
 		channelCache, _ := CacheGetChannel(channelId)
 		if channelCache == nil {
@@ -904,7 +983,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 			//return true
 		} else {
 			// 如果缓存渠道存在，且状态已是目标状态，直接返回
-			if channelCache.Status == status {
+			if channelCache.Status == status && !manualDisable {
 				return false
 			}
 			CacheUpdateChannelStatus(channelId, status)
@@ -924,6 +1003,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 	// stored row, keeping what another writer stores in other_info meanwhile.
 	written, err := UpdateChannelOtherInfo(channelId, func(channel *Channel) (map[string]any, error) {
 		shouldUpdateAbilities = false
+		info := channel.GetOtherInfo()
 		// Check the stored row too, since this node's cache may be stale.
 		if status == common.ChannelStatusAutoDisabled && channel.Status == common.ChannelStatusManuallyDisabled {
 			return nil, nil
@@ -935,24 +1015,27 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		}
 		// A manual channel operation must replace the exhaustion reason even
 		// when the status value is already manually disabled.
-		overridesKeyExhaustion := channel.ChannelInfo.IsMultiKey && usingKey == "" &&
-			status == common.ChannelStatusManuallyDisabled && reason != ChannelStatusReasonAllKeysDisabled &&
-			channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled
-		if channel.Status == status && !overridesKeyExhaustion {
+		overridesKeyExhaustion := channel.ChannelInfo.IsMultiKey && manualDisable &&
+			reason != ChannelStatusReasonAllKeysDisabled && info["status_reason"] == ChannelStatusReasonAllKeysDisabled
+		overridesCap := manualDisable && info["status_reason"] == ChannelStatusReasonPriceSyncCap
+		if channel.Status == status && !overridesKeyExhaustion && !overridesCap {
 			return nil, nil
 		}
 
-		if channel.ChannelInfo.IsMultiKey {
+		if channel.ChannelInfo.IsMultiKey && !overridesCap {
 			beforeStatus := channel.Status
 			handlerMultiKeyUpdate(channel, usingKey, status, reason)
 			shouldUpdateAbilities = beforeStatus != channel.Status
 		} else {
-			info := channel.GetOtherInfo()
+			if overridesCap {
+				delete(info, "price_sync_was_auto_disabled")
+				delete(info, "price_sync_previous_reason")
+			}
 			info["status_reason"] = reason
 			info["status_time"] = common.GetTimestamp()
 			channel.SetOtherInfo(info)
+			shouldUpdateAbilities = channel.Status != status
 			channel.Status = status
-			shouldUpdateAbilities = true
 		}
 		updates := map[string]any{"status": channel.Status}
 		if channel.ChannelInfo.IsMultiKey {
@@ -990,14 +1073,14 @@ func EnableChannelByTag(tag string) error {
 }
 
 func DisableChannelByTag(tag string) error {
-	// Explicit tag-level disable also cancels automatic restoration for
-	// channels that were already disabled because all keys were unavailable.
+	// Explicit tag-level disable also cancels automatic restoration.
 	var channels []Channel
 	if err := DB.Where("tag = ?", tag).Find(&channels).Error; err != nil {
 		return err
 	}
 	for _, channel := range channels {
-		if channel.ChannelInfo.IsMultiKey && channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled {
+		reason := channel.GetOtherInfo()["status_reason"]
+		if reason == ChannelStatusReasonPriceSyncCap || (channel.ChannelInfo.IsMultiKey && reason == ChannelStatusReasonAllKeysDisabled) {
 			if !UpdateChannelStatus(channel.Id, "", common.ChannelStatusManuallyDisabled, "manual tag operation") {
 				return fmt.Errorf("failed to disable channel #%d by tag", channel.Id)
 			}

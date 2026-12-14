@@ -32,7 +32,7 @@ export const PRICE_SYNC_KEYS = {
   upstream_seconds: 'upstream_price_sync.upstream_seconds',
   full_seconds: 'upstream_price_sync.full_seconds',
   default_markup: 'upstream_price_sync.default_markup',
-  min_margin: 'upstream_price_sync.min_margin',
+  max_ratio: 'upstream_price_sync.max_ratio',
   max_drop_ratio: 'upstream_price_sync.max_drop_ratio',
   max_removal_ratio: 'upstream_price_sync.max_removal_ratio',
   upstreams: 'upstream_price_sync.upstreams',
@@ -118,6 +118,38 @@ export function splitGroups(value: string): string[] {
   ]
 }
 
+const autoChannelSchema = z.object({
+  type: z.number().int().positive('Choose a channel type'),
+  priority: z.number().int('Enter a whole number'),
+  weight: z
+    .number()
+    .int('Enter a whole number')
+    .min(0, 'From 0 to 10000')
+    .max(10000, 'From 0 to 10000'),
+  relay_key_daily_usd: z
+    .number()
+    .min(0, 'From 0 to 1000000 USD')
+    .max(1_000_000, 'From 0 to 1000000 USD'),
+  token_prefix: z
+    .string()
+    .min(1, 'Enter a prefix of up to 20 characters')
+    .max(20, 'Enter a prefix of up to 20 characters')
+    .refine(trimmed, { message: 'Remove the leading and trailing spaces' }),
+  group_types: z.string().superRefine((value, ctx) => {
+    if (value.trim() === '') return
+    try {
+      if (isGroupTypes(JSON.parse(value))) return
+    } catch {
+      // reported below
+    }
+    ctx.addIssue({
+      code: 'custom',
+      message:
+        'Enter a JSON object that maps upstream group names to channel type numbers',
+    })
+  }),
+})
+
 const upstreamSchema = z.object({
   id: z
     .string()
@@ -135,6 +167,18 @@ const upstreamSchema = z.object({
     }),
   enabled: z.boolean(),
   auto_create: z.boolean(),
+  markup: z
+    .number()
+    .min(1, 'The markup must be from 1 to 10')
+    .max(PRICE_SYNC_MAX_MARKUP, 'The markup must be from 1 to 10')
+    .nullable()
+    .optional(),
+  max_ratio: z
+    .number()
+    .min(0, 'The ratio limit must be 0 or more')
+    .nullable()
+    .optional(),
+  auto_channel: autoChannelSchema.optional(),
   user_id: z
     .number()
     .int('Enter a whole number')
@@ -175,6 +219,7 @@ const channelSchema = z.object({
   max_ratio: z.number().min(0, 'The ratio limit must be 0 or more'),
   auto_apply: z.boolean(),
   auto_created: z.boolean(),
+  relay_key_name: z.string().optional(),
 })
 
 function isGroupTypes(value: unknown): value is Record<string, number> {
@@ -213,10 +258,7 @@ export const priceSyncSettingsSchema = z
       .number()
       .min(1, 'The markup must be from 1 to 10')
       .max(PRICE_SYNC_MAX_MARKUP, 'The markup must be from 1 to 10'),
-    min_margin: z
-      .number()
-      .min(0, 'The minimum margin must be from 0 to 10')
-      .max(10, 'The minimum margin must be from 0 to 10'),
+    max_ratio: z.number().min(0, 'The ratio limit must be 0 or more'),
     max_drop_ratio: z
       .number()
       .min(0, 'The share must be from 0 to 1')
@@ -226,37 +268,7 @@ export const priceSyncSettingsSchema = z
       .min(0, 'The share must be from 0 to 1')
       .max(1, 'The share must be from 0 to 1'),
     upstreams: z.array(upstreamSchema),
-    auto_channel: z.object({
-      type: z.number().int().positive('Choose a channel type'),
-      priority: z.number().int('Enter a whole number'),
-      weight: z
-        .number()
-        .int('Enter a whole number')
-        .min(0, 'From 0 to 10000')
-        .max(10000, 'From 0 to 10000'),
-      relay_key_daily_usd: z
-        .number()
-        .min(0, 'From 0 to 1000000 USD')
-        .max(1_000_000, 'From 0 to 1000000 USD'),
-      token_prefix: z
-        .string()
-        .min(1, 'Enter a prefix of up to 20 characters')
-        .max(20, 'Enter a prefix of up to 20 characters')
-        .refine(trimmed, { message: 'Remove the leading and trailing spaces' }),
-      group_types: z.string().superRefine((value, ctx) => {
-        if (value.trim() === '') return
-        try {
-          if (isGroupTypes(JSON.parse(value))) return
-        } catch {
-          // reported below
-        }
-        ctx.addIssue({
-          code: 'custom',
-          message:
-            'Enter a JSON object that maps upstream group names to channel type numbers',
-        })
-      }),
-    }),
+    auto_channel: autoChannelSchema,
     notify: z.object({
       enabled: z.boolean(),
       types: z.array(z.enum(PRICE_SYNC_NOTIFY_TYPES)),
@@ -276,14 +288,6 @@ export const priceSyncSettingsSchema = z
     channels: z.array(channelSchema),
   })
   .superRefine((value, ctx) => {
-    const minimum = 1 + value.min_margin
-    if (value.default_markup < minimum - 1e-9) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['default_markup'],
-        message: 'The markup must keep the minimum margin',
-      })
-    }
     const seen = new Set<number>()
     value.channels.forEach((channel, index) => {
       if (seen.has(channel.channel_id)) {
@@ -294,13 +298,6 @@ export const priceSyncSettingsSchema = z
         })
       }
       seen.add(channel.channel_id)
-      if (channel.markup !== 0 && channel.markup < minimum - 1e-9) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['channels', index, 'markup'],
-          message: 'The markup must keep the minimum margin',
-        })
-      }
     })
     const ids = new Set<string>()
     const addresses = new Set<string>()
@@ -336,7 +333,7 @@ export const DEFAULT_PRICE_SYNC_SETTINGS: PriceSyncSettings = {
   upstream_seconds: 300,
   full_seconds: 3600,
   default_markup: 1.3,
-  min_margin: 0.05,
+  max_ratio: 0,
   max_drop_ratio: 0.5,
   max_removal_ratio: 0.5,
   upstreams: [],
@@ -413,7 +410,6 @@ export function priceSyncSettingsFromOptions(
   const defaults = DEFAULT_PRICE_SYNC_SETTINGS
   const autoChannel = record(parseJson(options[PRICE_SYNC_KEYS.auto_channel]))
   const notify = record(parseJson(options[PRICE_SYNC_KEYS.notify]))
-  const groupTypes = record(autoChannel.group_types)
   const types = list<string>(notify.types).filter(
     (kind): kind is PriceSyncNotifyType =>
       (PRICE_SYNC_NOTIFY_TYPES as readonly string[]).includes(kind)
@@ -438,10 +434,7 @@ export function priceSyncSettingsFromOptions(
       options[PRICE_SYNC_KEYS.default_markup],
       defaults.default_markup
     ),
-    min_margin: numberOr(
-      options[PRICE_SYNC_KEYS.min_margin],
-      defaults.min_margin
-    ),
+    max_ratio: numberOr(options[PRICE_SYNC_KEYS.max_ratio], defaults.max_ratio),
     max_drop_ratio: numberOr(
       options[PRICE_SYNC_KEYS.max_drop_ratio],
       defaults.max_drop_ratio
@@ -463,24 +456,13 @@ export function priceSyncSettingsFromOptions(
         user_id: numberOr(item.user_id, 0),
         group_prefix: textOr(item.group_prefix, ''),
         excluded_groups: list<string>(item.excluded_groups).join(', '),
+        markup: typeof item.markup === 'number' ? item.markup : null,
+        max_ratio: typeof item.max_ratio === 'number' ? item.max_ratio : null,
+        ...(item.auto_channel
+          ? { auto_channel: readChannelTemplate(record(item.auto_channel)) }
+          : {}),
       })),
-    auto_channel: {
-      type: numberOr(autoChannel.type, defaults.auto_channel.type),
-      priority: numberOr(autoChannel.priority, 0),
-      weight: numberOr(autoChannel.weight, 0),
-      relay_key_daily_usd: numberOr(
-        autoChannel.relay_key_daily_usd,
-        defaults.auto_channel.relay_key_daily_usd
-      ),
-      token_prefix: textOr(
-        autoChannel.token_prefix,
-        defaults.auto_channel.token_prefix
-      ),
-      group_types:
-        Object.keys(groupTypes).length > 0
-          ? JSON.stringify(groupTypes, null, 2)
-          : '',
-    },
+    auto_channel: readChannelTemplate(autoChannel),
     notify: {
       enabled: notify.enabled === true,
       types: Array.isArray(notify.types) ? types : defaults.notify.types,
@@ -502,11 +484,38 @@ export function priceSyncSettingsFromOptions(
         max_ratio: numberOr(item.max_ratio, 0),
         auto_apply: item.auto_apply === true,
         auto_created: item.auto_created === true,
+        ...(typeof item.relay_key_name === 'string' && item.relay_key_name
+          ? { relay_key_name: item.relay_key_name }
+          : {}),
       })),
   }
 }
 
 // priceSyncOptionValues is what each setting saves as.
+function readChannelTemplate(autoChannel: Record<string, unknown>) {
+  const groupTypes = record(autoChannel.group_types)
+  return {
+    type: numberOr(
+      autoChannel.type,
+      DEFAULT_PRICE_SYNC_SETTINGS.auto_channel.type
+    ),
+    priority: numberOr(autoChannel.priority, 0),
+    weight: numberOr(autoChannel.weight, 0),
+    relay_key_daily_usd: numberOr(
+      autoChannel.relay_key_daily_usd,
+      DEFAULT_PRICE_SYNC_SETTINGS.auto_channel.relay_key_daily_usd
+    ),
+    token_prefix: textOr(
+      autoChannel.token_prefix,
+      DEFAULT_PRICE_SYNC_SETTINGS.auto_channel.token_prefix
+    ),
+    group_types:
+      Object.keys(groupTypes).length > 0
+        ? JSON.stringify(groupTypes, null, 2)
+        : '',
+  }
+}
+
 export function packPriceSyncUpstreams(upstreams: PriceSyncUpstream[]) {
   return upstreams.map((upstream) => ({
     id: upstream.id,
@@ -517,6 +526,36 @@ export function packPriceSyncUpstreams(upstreams: PriceSyncUpstream[]) {
     ...(upstream.user_id > 0 ? { user_id: upstream.user_id } : {}),
     ...(upstream.group_prefix ? { group_prefix: upstream.group_prefix } : {}),
     excluded_groups: splitGroups(upstream.excluded_groups),
+    ...(upstream.markup != null ? { markup: upstream.markup } : {}),
+    ...(upstream.max_ratio != null ? { max_ratio: upstream.max_ratio } : {}),
+    ...(upstream.auto_channel
+      ? { auto_channel: packChannelTemplate(upstream.auto_channel) }
+      : {}),
+  }))
+}
+
+function packChannelTemplate(template: PriceSyncSettings['auto_channel']) {
+  return {
+    ...template,
+    group_types:
+      template.group_types.trim() === ''
+        ? {}
+        : JSON.parse(template.group_types),
+  }
+}
+
+export function packPriceSyncChannels(channels: PriceSyncSettings['channels']) {
+  return channels.map((channel) => ({
+    channel_id: channel.channel_id,
+    ...(channel.upstream_id ? { upstream_id: channel.upstream_id } : {}),
+    upstream_group: channel.upstream_group,
+    markup: channel.markup,
+    max_ratio: channel.max_ratio,
+    auto_apply: channel.auto_apply,
+    ...(channel.auto_created ? { auto_created: true } : {}),
+    ...(channel.relay_key_name
+      ? { relay_key_name: channel.relay_key_name }
+      : {}),
   }))
 }
 
@@ -531,56 +570,28 @@ export function priceSyncOptionValues(
     [PRICE_SYNC_KEYS.upstream_seconds]: values.upstream_seconds,
     [PRICE_SYNC_KEYS.full_seconds]: values.full_seconds,
     [PRICE_SYNC_KEYS.default_markup]: values.default_markup,
-    [PRICE_SYNC_KEYS.min_margin]: values.min_margin,
+    [PRICE_SYNC_KEYS.max_ratio]: values.max_ratio,
     [PRICE_SYNC_KEYS.max_drop_ratio]: values.max_drop_ratio,
     [PRICE_SYNC_KEYS.max_removal_ratio]: values.max_removal_ratio,
     [PRICE_SYNC_KEYS.upstreams]: JSON.stringify(
       packPriceSyncUpstreams(values.upstreams)
     ),
-    [PRICE_SYNC_KEYS.auto_channel]: JSON.stringify({
-      type: values.auto_channel.type,
-      priority: values.auto_channel.priority,
-      weight: values.auto_channel.weight,
-      group_types:
-        values.auto_channel.group_types.trim() === ''
-          ? {}
-          : JSON.parse(values.auto_channel.group_types),
-      relay_key_daily_usd: values.auto_channel.relay_key_daily_usd,
-      token_prefix: values.auto_channel.token_prefix,
-    }),
     [PRICE_SYNC_KEYS.notify]: JSON.stringify(values.notify),
     [PRICE_SYNC_KEYS.channels]: JSON.stringify(
-      values.channels.map((channel) => ({
-        channel_id: channel.channel_id,
-        ...(channel.upstream_id ? { upstream_id: channel.upstream_id } : {}),
-        upstream_group: channel.upstream_group,
-        markup: channel.markup,
-        max_ratio: channel.max_ratio,
-        auto_apply: channel.auto_apply,
-        ...(channel.auto_created ? { auto_created: true } : {}),
-      }))
+      packPriceSyncChannels(values.channels)
     ),
   }
 }
 
-// priceSyncUpdates lists the settings that changed, in an order the server
-// accepts: a lower minimum margin is saved first, so markups it allows can
-// follow; a higher one last, after the markups it needs.
 export function priceSyncUpdates(
   values: PriceSyncSettings,
   saved: PriceSyncSettings
 ): Array<{ key: string; value: string | number | boolean }> {
   const next = priceSyncOptionValues(values)
   const before = priceSyncOptionValues(saved)
-  const changed = Object.keys(next)
+  return Object.keys(next)
     .filter((key) => next[key] !== before[key])
     .map((key) => ({ key, value: next[key] }))
-  const margin = changed.find((item) => item.key === PRICE_SYNC_KEYS.min_margin)
-  if (!margin) return changed
-  const rest = changed.filter((item) => item !== margin)
-  return values.min_margin < saved.min_margin
-    ? [margin, ...rest]
-    : [...rest, margin]
 }
 
 export type PriceSyncAction =
@@ -615,6 +626,7 @@ export type PriceSyncChannelRow = {
   name: string
   group: string
   upstream_id: string | null
+  upstream_url?: string | null
   upstream_group: string
   auto_created: boolean
   locked: boolean
@@ -623,6 +635,7 @@ export type PriceSyncChannelRow = {
   state: 'in_step' | 'pending' | 'skipped'
   issue: string | null
   markup: number | null
+  max_ratio?: number
   ratio: { cost: number; current: number | null; target: number } | null
   add: string[]
   remove: Array<{ model: string; reason: string }>
@@ -651,6 +664,14 @@ export type PriceSyncAdmission = {
     | 'unmapped'
   reason: string | null
   channel_id: number | null
+}
+
+export function priceSyncRatioText(row: PriceSyncChannelRow) {
+  if (row.ratio === null) return '-'
+  const current = row.ratio.current === null ? '-' : String(row.ratio.current)
+  return row.ratio.current === row.ratio.target
+    ? current
+    : `${current} → ${row.ratio.target}`
 }
 
 export type PriceSyncUpstreamState = {
@@ -860,7 +881,7 @@ export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
       )
     case 'token_expiring':
       return t(
-        'The access token of the service expires in {{days}} days and was not replaced automatically. Generate a new token',
+        'The service credential expires in {{days}} days. Check the gateway logs for the rotation failure.',
         params
       )
     case 'groups_not_admitted':
@@ -915,10 +936,30 @@ export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
         params
       )
     case 'ratio_over_limit':
+      if (typeof params.upstream === 'string') {
+        const message = t(
+          '{{upstream}} / {{upstream_group}} → {{group}}: target ratio {{ratio}} exceeds {{limit}}',
+          params
+        )
+        return params.channel ? `${message} (#${params.channel})` : message
+      }
+      if (!params.channel) {
+        return t(
+          'Group {{group}} has target ratio {{ratio}}, above its limit of {{limit}}',
+          params
+        )
+      }
       return t(
-        'The ratio of group {{group}} is {{ratio}}, above its limit of {{limit}}; it still follows the upstream',
+        'Group {{group}} (channel #{{channel}}) has target ratio {{ratio}}, above its limit of {{limit}}',
         params
       )
+    case 'group_ratio_below_cost':
+      return t(
+        'Group {{group}} has ratio {{ratio}}, below the upstream cost of {{cost}}',
+        params
+      )
+    case 'binding_conflict':
+      return t('Channel #{{channel}} has a conflicting group binding', params)
     case 'margin_low':
       return t(
         'Group {{group}} is locked and its ratio {{ratio}} is below the upstream cost of {{cost}} plus the minimum margin',
@@ -995,6 +1036,12 @@ export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
 
 export function priceSyncIssueText(t: TFunction, issue: string) {
   switch (issue) {
+    case 'binding_conflict':
+      return t('Conflicting group binding')
+    case 'upstream_address_mismatch':
+      return t('Channel address differs from the upstream')
+    case 'ratio_over_limit':
+      return t('Ratio over limit')
     case 'channel_missing':
       return t('Channel not found')
     case 'upstream_missing':
@@ -1024,6 +1071,8 @@ export function priceSyncIssueText(t: TFunction, issue: string) {
 
 export function priceSyncReasonText(t: TFunction, reason: string) {
   switch (reason) {
+    case 'ratio_over_limit':
+      return t('Ratio over limit')
     case 'moved':
       return t('Moved to another upstream group')
     case 'vanished':
@@ -1085,6 +1134,8 @@ export function priceSyncAdmissionText(
       return t('Not resold')
     case 'not_admitted':
       switch (entry.reason) {
+        case 'ratio_over_limit':
+          return t('Ratio over limit, never listed')
         case 'empty':
           return t('Not resold: no models')
         case 'unpriceable':

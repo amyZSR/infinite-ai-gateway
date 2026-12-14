@@ -25,6 +25,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // setupUpstreamPriceSyncTest opens an options table and restores the option
@@ -78,14 +79,12 @@ func TestUpdateOptionValidatesUpstreamPriceSyncSettings(t *testing.T) {
 	commandKey := operation_setting.UpstreamPriceSyncCommandOptionKey
 	reportKey := operation_setting.UpstreamPriceSyncReportOptionKey
 
-	marginKey := operation_setting.UpstreamPriceSyncMinMarginOptionKey
+	limitKey := operation_setting.UpstreamPriceSyncMaxRatioOptionKey
 	defaultMarkupKey := operation_setting.UpstreamPriceSyncDefaultMarkupOptionKey
 	upstreamsKey := operation_setting.UpstreamPriceSyncUpstreamsOptionKey
 	templateKey := operation_setting.UpstreamPriceSyncAutoChannelOptionKey
 	notifyKey := operation_setting.UpstreamPriceSyncNotifyOptionKey
 
-	// The steps run in order: the minimum margin is checked against what is
-	// saved by then.
 	steps := []struct {
 		name      string
 		key       string
@@ -94,17 +93,15 @@ func TestUpdateOptionValidatesUpstreamPriceSyncSettings(t *testing.T) {
 	}{
 		{"markup below the upstream cost", channelsKey, `[{"channel_id":3,"upstream_group":"GPT-Plus","markup":0.99}]`, "The markup of channel 3 must be from 1 to 10"},
 		{"mistyped markup", channelsKey, `[{"channel_id":3,"upstream_group":"GPT-Plus","markup":13}]`, "The markup of channel 3 must be from 1 to 10"},
-		{"markup under the default minimum margin of 5%", channelsKey, `[{"channel_id":3,"upstream_group":"GPT-Plus","markup":1.04}]`, "The markup of channel 3 must be at least 1.05 to keep the minimum margin"},
 		{"channel listed twice", channelsKey, `[{"channel_id":3,"upstream_group":"A","markup":1.3},{"channel_id":3,"upstream_group":"B","markup":1.3}]`, "Each synced channel needs its own channel ID"},
 		{"upstream group with a trailing space", channelsKey, `[{"channel_id":3,"upstream_group":"GPT-Plus ","markup":1.3}]`, "Channel 3 needs an upstream group name of up to 64 characters without leading or trailing spaces"},
 		{"negative ratio limit", channelsKey, `[{"channel_id":3,"upstream_group":"GPT-Plus","markup":1.3,"max_ratio":-1}]`, "The ratio limit of channel 3 must be 0 or more"},
 		{"channels not in a list", channelsKey, `{"3":"GPT-Plus"}`, "The synced channels must be a JSON list"},
 		{"save channels, one with the default markup", channelsKey, `[{"channel_id":3,"upstream_group":"GPT-Plus","markup":1.05,"max_ratio":1,"auto_apply":true},{"channel_id":4,"upstream_id":"main","upstream_group":"Qwen","markup":0,"auto_apply":true,"auto_created":true}]`, ""},
-		{"minimum margin a channel would not keep", marginKey, "0.1", "Raise the markup of channels #3 to at least 1.1 first"},
-		{"minimum margin the default markup would not keep", marginKey, "0.31", "Raise the default markup to at least 1.31 first"},
-		{"default markup under the minimum margin", defaultMarkupKey, "1.01", "The default markup must be at least 1.05 to keep the minimum margin"},
-		{"lower minimum margin", marginKey, "0", ""},
-		{"markup of 1 once no margin is required", channelsKey, `[{"channel_id":3,"upstream_group":"GPT-Plus","markup":1}]`, ""},
+		{"negative default limit", limitKey, "-0.01", "The ratio limit must be 0 or more"},
+		{"default limit", limitKey, "1.2", ""},
+		{"default markup at cost", defaultMarkupKey, "1", ""},
+		{"channel markup at cost", channelsKey, `[{"channel_id":3,"upstream_group":"GPT-Plus","markup":1}]`, ""},
 		{"poll interval too short", operation_setting.UpstreamPriceSyncPollSecondsOptionKey, "4", "The revision poll interval must be a whole number from 5 to 600 seconds"},
 		{"upstream interval not a whole number", operation_setting.UpstreamPriceSyncUpstreamSecondsOptionKey, "90.5", "The upstream read interval must be a whole number from 60 to 86400 seconds"},
 		{"full check every week", operation_setting.UpstreamPriceSyncFullSecondsOptionKey, "604800", ""},
@@ -116,7 +113,7 @@ func TestUpdateOptionValidatesUpstreamPriceSyncSettings(t *testing.T) {
 		{"upstream id with capitals", upstreamsKey, `[{"id":"Main","name":"Main","base_url":"https://upstream.example","enabled":true}]`, "Each upstream needs its own ID of lowercase letters, digits and dashes"},
 		{"two upstreams at one address", upstreamsKey, `[{"id":"a","name":"A","base_url":"https://upstream.example"},{"id":"b","name":"B","base_url":"https://upstream.example"}]`, "Upstream B has the address of another upstream"},
 		{"group prefix with a comma", upstreamsKey, `[{"id":"main","name":"Main","base_url":"https://upstream.example","group_prefix":"a,b"}]`, "The group prefix of upstream Main must be up to 32 characters without spaces at either end or commas"},
-		{"save upstreams", upstreamsKey, `[{"id":"main","name":"Main","base_url":"https://upstream.example","enabled":true,"auto_create":true,"excluded_groups":["auto"]}]`, ""},
+		{"save upstreams", upstreamsKey, `[{"id":"main","name":"Main","base_url":"https://upstream.example","enabled":true,"auto_create":true,"excluded_groups":["auto"],"markup":1,"max_ratio":0,"auto_channel":{"type":60,"relay_key_daily_usd":10,"token_prefix":"resale-"}}]`, ""},
 		{"template without a channel type", templateKey, `{"type":0,"token_prefix":"price-sync-"}`, "Choose the channel type of new channels"},
 		{"negative daily limit of a relay key", templateKey, `{"type":60,"relay_key_daily_usd":-1,"token_prefix":"price-sync-"}`, "The daily limit of each relay key must be from 0 to 1000000 USD"},
 		{"save template", templateKey, `{"type":60,"group_types":{"Midjourney":5},"relay_key_daily_usd":20,"token_prefix":"price-sync-"}`, ""},
@@ -141,6 +138,117 @@ func TestUpdateOptionValidatesUpstreamPriceSyncSettings(t *testing.T) {
 	}
 	assert.JSONEq(t, `[{"channel_id":3,"upstream_group":"GPT-Plus","markup":1}]`, storedOption(t, channelsKey))
 	assert.Equal(t, "604800", storedOption(t, operation_setting.UpstreamPriceSyncFullSecondsOptionKey))
+}
+
+func TestPriceSyncBindingUsesActualDownstreamGroup(t *testing.T) {
+	setupUpstreamPriceSyncTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+	address := "https://upstream.example"
+	require.NoError(t, model.DB.Create(&[]model.Channel{
+		{Id: 1, Name: "A", Group: "local-a", BaseURL: &address},
+		{Id: 2, Name: "B", Group: "local-b", BaseURL: &address},
+		{Id: 3, Name: "C", Group: "local-a", BaseURL: &address},
+	}).Error)
+	upstreams := []operation_setting.UpstreamPriceSyncUpstream{{ID: "main", BaseURL: address}}
+	for _, test := range []struct {
+		name       string
+		bindings   string
+		conflicted bool
+	}{
+		{"distinct groups on one upstream", `[{"channel_id":1,"upstream_id":"main","upstream_group":"A"},{"channel_id":2,"upstream_id":"main","upstream_group":"B"}]`, false},
+		{"duplicate source including a legacy binding", `[{"channel_id":1,"upstream_id":"main","upstream_group":"A"},{"channel_id":2,"upstream_group":"A"}]`, true},
+		{"duplicates actual downstream group", `[{"channel_id":1,"upstream_id":"main","upstream_group":"A"},{"channel_id":3,"upstream_id":"main","upstream_group":"C"}]`, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := service.ValidatePriceSyncBindings(upstreams, test.bindings)
+			if test.conflicted {
+				require.EqualError(t, err, "Each upstream group and downstream group can have only one synced channel")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestPriceSyncRemovalRetryNormalizesLegacyBindings(t *testing.T) {
+	setupUpstreamPriceSyncTest(t)
+	t.Setenv("PRICE_SYNC_CREDENTIALS_DIR", "")
+	address := "https://upstream.example"
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 1, Name: "Legacy", Group: "local", BaseURL: &address}).Error)
+	require.NoError(t, model.UpdateOptionsBulk(map[string]string{
+		operation_setting.UpstreamPriceSyncUpstreamsOptionKey: `[{"id":"main","name":"Main","base_url":"https://upstream.example"}]`,
+		operation_setting.UpstreamPriceSyncChannelsOptionKey:  `[{"channel_id":1,"upstream_group":"vip"}]`,
+	}))
+	bindings := operation_setting.UpstreamPriceSyncChannels()
+	update := service.PriceSyncUpstreamsUpdate{
+		Expected: operation_setting.UpstreamPriceSyncUpstreams(), Upstreams: []operation_setting.UpstreamPriceSyncUpstream{},
+		ExpectedChannels: &bindings, Channels: &bindings,
+	}
+	for range 2 {
+		_, err := service.UpdatePriceSyncUpstreams(update)
+		require.NoError(t, err)
+		assert.Empty(t, operation_setting.UpstreamPriceSyncChannels())
+	}
+}
+
+func TestPriceSyncCapStatusKeepsManualOwnershipAndRoutingInStep(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.SystemTask{}))
+	channel := model.Channel{Id: 1, Name: "VIP", Group: "vip", Models: "example-model", Status: common.ChannelStatusEnabled}
+	require.NoError(t, db.Create(&channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Params = gin.Params{{Key: "id", Value: "1"}}
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/1/status", strings.NewReader(`{"status":2,"price_sync_ratio_limit":true}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	UpdateChannelStatus(c)
+	assert.Contains(t, recorder.Body.String(), `"success":false`)
+
+	checkState := func(expected int, enabled bool) {
+		t.Helper()
+		var stored model.Channel
+		require.NoError(t, db.First(&stored, 1).Error)
+		assert.Equal(t, expected, stored.Status)
+		var ability model.Ability
+		require.NoError(t, db.First(&ability, "channel_id = ?", 1).Error)
+		assert.Equal(t, enabled, ability.Enabled)
+	}
+	checkState(common.ChannelStatusEnabled, true)
+	applyCap := func(status int) bool {
+		_, changed := model.UpdatePriceSyncCapStatus(1, status)
+		return changed
+	}
+	t.Run("rolls back if the ability write fails", func(t *testing.T) {
+		const hook = "test:cap-ability-write"
+		require.NoError(t, db.Callback().Update().Before("gorm:update").Register(hook, func(tx *gorm.DB) {
+			if tx.Statement.Table == "abilities" {
+				_ = tx.AddError(fmt.Errorf("fixture ability update failed"))
+			}
+		}))
+		t.Cleanup(func() { require.NoError(t, db.Callback().Update().Remove(hook)) })
+		assert.False(t, applyCap(common.ChannelStatusManuallyDisabled))
+		checkState(common.ChannelStatusEnabled, true)
+	})
+
+	require.True(t, applyCap(common.ChannelStatusManuallyDisabled))
+	checkState(common.ChannelStatusManuallyDisabled, false)
+	require.True(t, applyCap(common.ChannelStatusEnabled))
+	checkState(common.ChannelStatusEnabled, true)
+	require.True(t, applyCap(common.ChannelStatusManuallyDisabled))
+	require.True(t, model.UpdateChannelStatus(1, "", common.ChannelStatusManuallyDisabled, "manual operation"))
+	assert.False(t, applyCap(common.ChannelStatusManuallyDisabled))
+	assert.False(t, applyCap(common.ChannelStatusEnabled))
+	checkState(common.ChannelStatusManuallyDisabled, false)
+
+	require.True(t, model.UpdateChannelStatus(1, "", common.ChannelStatusEnabled, "manual operation"))
+	require.True(t, model.UpdateChannelStatus(1, "", common.ChannelStatusAutoDisabled, "provider health check failed"))
+	require.True(t, applyCap(common.ChannelStatusManuallyDisabled))
+	status, changed := model.UpdatePriceSyncCapStatus(1, common.ChannelStatusEnabled)
+	require.True(t, changed)
+	assert.Equal(t, common.ChannelStatusAutoDisabled, status)
+	checkState(common.ChannelStatusAutoDisabled, false)
 }
 
 // The console writes GroupRatio, while group_ratio_setting.group_ratio loads
@@ -557,10 +665,9 @@ func issuePriceSyncTokenProof(t *testing.T, identity service.AuthIdentity) strin
 	return issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopePriceSyncTokenGenerate}, "password")
 }
 
-// The service's token is minted only from a browser session with a proof of
-// its own scope, handed over in the file, never shown, and replaced before it
-// expires, also when its owner has as many tokens as allowed; a token an
-// administrator deleted stays deleted.
+// Browser minting requires a proof of its own scope. Both it and the
+// background bootstrap hand over the token in the file, and rotation
+// respects revocation and the owner's token limit.
 func TestPriceSyncTokenIsHandedOverAndReplaced(t *testing.T) {
 	user, _ := setupAccessTokenAudit(t)
 	require.NoError(t, model.DB.Model(user).Update("role", common.RoleRootUser).Error)
@@ -568,7 +675,16 @@ func TestPriceSyncTokenIsHandedOverAndReplaced(t *testing.T) {
 	t.Setenv("PRICE_SYNC_CREDENTIALS_DIR", dir)
 	router := newPriceSyncCredentialsRouter()
 	identity, browser := createAccessTokenTestSession(t, user.Id, "price-sync-token")
-
+	key := operation_setting.UpstreamPriceSyncUpstreamsOptionKey
+	common.OptionMapRWMutex.Lock()
+	previousOptions := common.OptionMap
+	common.OptionMap = map[string]string{key: `[{"id":"main","name":"Main","base_url":"https://upstream.example","enabled":true}]`}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptions
+		common.OptionMapRWMutex.Unlock()
+	})
 	response := accessTokenRequest(router, "POST", "/api/option/price_sync/token", browser, "", "")
 	assert.Equal(t, http.StatusForbidden, response.Code)
 	assert.Contains(t, response.Body.String(), `"code":"SECURITY_PROOF_REQUIRED"`)
@@ -579,6 +695,11 @@ func TestPriceSyncTokenIsHandedOverAndReplaced(t *testing.T) {
 	assert.Contains(t, response.Body.String(), `"code":"SECURITY_PROOF_SCOPE_MISMATCH"`, "the proof for an ordinary token with this grant does not serve")
 	_, err := os.Stat(filepath.Join(dir, "credentials.json"))
 	assert.True(t, os.IsNotExist(err), "nothing is handed over without a valid proof")
+	bootstrapped, err := service.RotatePriceSyncTokenIfDue(time.Now())
+	require.NoError(t, err)
+	require.NotNil(t, bootstrapped.Token)
+	assert.True(t, bootstrapped.Token.InternalOnly)
+	assert.Equal(t, user.Id, bootstrapped.Token.UserId)
 
 	proof := issuePriceSyncTokenProof(t, identity)
 	response = accessTokenRequest(router, "POST", "/api/option/price_sync/token", browser, proof, "")

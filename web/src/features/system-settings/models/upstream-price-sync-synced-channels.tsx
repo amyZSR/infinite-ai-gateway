@@ -49,7 +49,6 @@ import {
 } from '@/components/ui/table'
 import { getChannels } from '@/features/channels/api'
 
-import { DraftNumberInput } from './draft-number-input'
 import type {
   PriceSyncChannel,
   PriceSyncSettings,
@@ -119,8 +118,6 @@ export function UpstreamPriceSyncSyncedChannels(
               <TableHead>{t('Channel')}</TableHead>
               <TableHead>{t('Upstream')}</TableHead>
               <TableHead>{t('Upstream group')}</TableHead>
-              <TableHead>{t('Markup')}</TableHead>
-              <TableHead>{t('Ratio limit')}</TableHead>
               <TableHead>{t('Locked')}</TableHead>
               <TableHead>
                 <span className='sr-only'>{t('Actions')}</span>
@@ -230,49 +227,6 @@ export function UpstreamPriceSyncSyncedChannels(
                       <FormItem>
                         <FormControl>
                           <Input {...field} aria-label={t('Upstream group')} />
-                        </FormControl>
-                        <FormMessage />
-                      </FormItem>
-                    )}
-                  />
-                </TableCell>
-                <TableCell className='w-28 align-top'>
-                  <FormField
-                    control={form.control}
-                    name={`channels.${index}.markup`}
-                    render={({ field }) => (
-                      <FormItem>
-                        <FormControl>
-                          <DraftNumberInput
-                            aria-label={t('Markup')}
-                            value={field.value === 0 ? '' : field.value}
-                            onValueChange={field.onChange}
-                            onBlur={field.onBlur}
-                            placeholder={t('Default')}
-                            step='0.01'
-                            min={0}
-                          />
-                        </FormControl>
-                        <FormMessage />
-                      </FormItem>
-                    )}
-                  />
-                </TableCell>
-                <TableCell className='w-28 align-top'>
-                  <FormField
-                    control={form.control}
-                    name={`channels.${index}.max_ratio`}
-                    render={({ field }) => (
-                      <FormItem>
-                        <FormControl>
-                          <DraftNumberInput
-                            aria-label={t('Ratio limit')}
-                            value={field.value}
-                            onValueChange={field.onChange}
-                            onBlur={field.onBlur}
-                            step='0.01'
-                            min={0}
-                          />
                         </FormControl>
                         <FormMessage />
                       </FormItem>
