@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 )
@@ -13,6 +14,18 @@ func GetModelPricingConfig(c *gin.Context) {
 	snapshot, err := model.GetModelPricingSnapshot(c.QueryArray("model"))
 	if err != nil {
 		common.ApiError(c, err)
+		return
+	}
+	if c.Query("task_guard") == "1" && len(c.QueryArray("model")) > 0 {
+		var guarded []string
+		if err := model.DB.Model(&model.PriceSyncTaskPolicy{}).Where("model_name IN ?", c.QueryArray("model")).Distinct("model_name").Pluck("model_name", &guarded).Error; err != nil {
+			taskFailure(c, 503, "TASK_SNAPSHOT_UNAVAILABLE")
+			return
+		}
+		common.ApiSuccess(c, struct {
+			*model.ModelPricingSnapshot
+			Guarded []string `json:"task_guard"`
+		}{snapshot, guarded})
 		return
 	}
 	common.ApiSuccess(c, snapshot)
@@ -72,6 +85,16 @@ func UpdateModelPricingConfig(c *gin.Context) {
 	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
 		return
+	}
+	if middleware.PriceSyncWriteLocked(c) {
+		var names []string
+		for _, change := range request.Changes {
+			names = append(names, change.ModelName)
+		}
+		if protected, err := model.PriceSyncTaskProtected(names); err != nil || protected {
+			c.JSON(http.StatusConflict, gin.H{"success": false, "code": "TASK_PRICE_PROTECTED"})
+			return
+		}
 	}
 	if err := model.UpdateModelPricing(request.Changes); err != nil {
 		status := http.StatusBadRequest

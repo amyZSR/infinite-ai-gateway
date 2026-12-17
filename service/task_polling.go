@@ -571,6 +571,10 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	key := ch.Key
 
 	privateData := task.PrivateData
+	if receipt := privateData.VideoReceipt; receipt != nil &&
+		(task.ChannelId != ch.Id || ch.Type != constant.ChannelTypeNewAPI || receipt.AddressHash != TaskDigest(strings.TrimRight(baseURL, "/"))) {
+		return errors.New("task video channel changed since submission")
+	}
 	if privateData.Key != "" {
 		key = privateData.Key
 	}
@@ -596,6 +600,10 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassAuth, resp.StatusCode, "")
 	case pollClassTransient:
 		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassTransient, resp.StatusCode, "")
+	}
+
+	if !matchesTaskVideoResponse(task, responseBody) {
+		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, resp.StatusCode, "missing or mismatched upstream video id")
 	}
 
 	taskResult := &relaycommon.TaskInfo{}
@@ -624,6 +632,9 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, resp.StatusCode, unrecognizedPollDetail(taskResult.Reason, responseBody))
 	}
 
+	if parsedStatus == model.TaskStatusSuccess && resp.StatusCode/100 == 2 {
+		reconcileTaskVideo(ctx, ch, task, taskResult, responseBody)
+	}
 	task.Data = redactVideoResponseBody(responseBody)
 	if len(taskResult.PluginState) > 0 {
 		task.PrivateData.PluginState = taskResult.PluginState
@@ -776,6 +787,14 @@ func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor
 		// 用量表达式结算只适用于成功任务；失败任务由调用方全额退款。
 		if task.Status == model.TaskStatusFailure {
 			return false
+		}
+		snapshot := bc.TieredSnapshot
+		if missingTaskAdapterFacts(string(task.Platform), snapshot.ModelName, snapshot.UsageFacts, taskResult.UsageFacts) {
+			logger.LogWarn(ctx, common.LogText("task %s missing final usage, keeping pre-consumed quota for review", task.TaskID))
+			if err := flagTaskAdapterReview(task.ChannelId, string(task.Platform), snapshot.ModelName, "usage_unverified"); err != nil {
+				common.SysError("price sync could not flag incomplete task usage")
+			}
+			return true
 		}
 		result, usageFacts, err := EvaluateTaskCompletionUsage(bc.TieredSnapshot, taskResult.UsageFacts)
 		if err != nil {

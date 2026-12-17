@@ -140,6 +140,26 @@ export function UpstreamPriceSyncReport(props: UpstreamPriceSyncReportProps) {
             </p>
           )}
 
+          {report?.task_pricing && (
+            <div className='flex flex-wrap items-center gap-2 text-sm'>
+              <span>
+                {t('Task pricing')} ·{' '}
+                {formatTimestampToDate(report.task_pricing.checked_at)}
+              </span>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                disabled={busy}
+                onClick={() => send.mutate({ action: 'recheck_task' })}
+              >
+                {t('Recheck task pricing')}
+              </Button>
+              {report.task_pricing.total > report.task_pricing.rows.length && (
+                <span>{t('Some results are omitted')}</span>
+              )}
+            </div>
+          )}
           {report && report.alerts.length > 0 && (
             <ul className='flex flex-col gap-2' aria-label={t('Alerts')}>
               {report.alerts.map((alert) => (

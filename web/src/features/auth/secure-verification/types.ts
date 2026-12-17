@@ -35,6 +35,7 @@ export type SecurityProofScope =
   | 'access_token.update'
   | 'access_token.revoke'
   | 'price_sync.token.generate'
+  | 'price_sync.task.approve'
   | 'account.binding.bind'
   | 'account.binding.unbind'
   | 'account.password.set'

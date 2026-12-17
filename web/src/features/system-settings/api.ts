@@ -26,6 +26,7 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 
 import type {
   PriceSyncCredentials,
+  TaskPolicy,
   PriceSyncCredentialsUpdate,
   packPriceSyncChannels,
   packPriceSyncUpstreams,
@@ -64,6 +65,26 @@ type PriceSyncCredentialsResponse = {
 
 // The price sync service's credentials: the console sends them and sees
 // their last characters only.
+export async function getTaskPolicies() {
+  const res = await api.get<{
+    success: boolean
+    message?: string
+    data?: TaskPolicy[]
+  }>('/api/option/price_sync/task_policy')
+  return requireServerSuccess(res.data).data ?? []
+}
+
+export async function saveTaskPolicy(policy: TaskPolicy, proofToken: string) {
+  return authResult<{ revision: number }>(
+    api.put('/api/option/price_sync/task_policy', policy, {
+      ...authRequestOptions,
+      headers: { 'X-Security-Proof': proofToken },
+      singleUseAuthorization: true,
+    }),
+    'Failed to update settings'
+  )
+}
+
 export async function getPriceSyncCredentials() {
   const res = await api.get<PriceSyncCredentialsResponse>(
     '/api/option/price_sync/credentials'

@@ -1,0 +1,543 @@
+package service
+
+import (
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/expr-lang/expr/ast"
+	"github.com/expr-lang/expr/parser"
+)
+
+type TaskRule struct {
+	Branch string                               `json:"branch"`
+	Mode   string                               `json:"mode"`
+	Expr   string                               `json:"expr"`
+	Fields map[string]jsplugin.UsageFieldSchema `json:"fields"`
+}
+
+type TaskPriceInput struct {
+	UpstreamID string     `json:"upstream_id"`
+	Group      string     `json:"group"`
+	ChannelID  int        `json:"channel_id"`
+	Model      string     `json:"model"`
+	Rules      []TaskRule `json:"rules"`
+	Endpoints  []string   `json:"endpoints"`
+	Ordinary   bool       `json:"ordinary"`
+}
+
+type TaskPriceResult struct {
+	Input         TaskPriceInput            `json:"-"`
+	Adapter       *TaskAdapter              `json:"adapter,omitempty"`
+	State         string                    `json:"state"`
+	Managed       bool                      `json:"managed"`
+	Unsafe        bool                      `json:"unsafe,omitempty"`
+	Plugin        string                    `json:"plugin,omitempty"`
+	PluginVersion string                    `json:"plugin_version,omitempty"`
+	SHA256        string                    `json:"sha256,omitempty"`
+	Branch        string                    `json:"branch,omitempty"`
+	Protocols     []string                  `json:"protocols,omitempty"`
+	Contracts     map[string]string         `json:"contracts,omitempty"`
+	Issues        []string                  `json:"issues,omitempty"`
+	Plan          string                    `json:"plan,omitempty"`
+	Version       string                    `json:"version,omitempty"`
+	PriceHash     string                    `json:"price_hash,omitempty"`
+	Policy        model.PriceSyncTaskPolicy `json:"-"`
+	Channel       *model.Channel            `json:"-"`
+	Change        model.ModelPricingChange  `json:"-"`
+	Rule          TaskRule                  `json:"-"`
+}
+
+func TaskDigest(value any) string {
+	data, _ := common.Marshal(value)
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+func TaskScope(id, group, name string) string { return TaskDigest([]string{id, group, name}) }
+
+func TaskSource(id string) (operation_setting.UpstreamPriceSyncUpstream, bool) {
+	for _, up := range operation_setting.UpstreamPriceSyncUpstreams() {
+		if up.ID == id && up.Enabled {
+			return up, true
+		}
+	}
+	return operation_setting.UpstreamPriceSyncUpstream{}, false
+}
+
+// The contract freezes units, branches and the expression tree. A coefficient
+// multiplying a measured fact may change without granting new access to facts.
+func taskContract(rule TaskRule, input TaskPriceInput) string {
+	if len(rule.Expr) > 16384 || rule.Mode != "tiered_expr" || len(rule.Fields) > 64 || strings.Contains(rule.Expr, "|||") {
+		return ""
+	}
+	v, body := billingexpr.ParseExprVersion(rule.Expr)
+	tree, err := parser.Parse(body)
+	if err != nil {
+		return ""
+	}
+	dynamic := false
+	ast.Find(tree.Node, func(node ast.Node) bool {
+		if call, ok := node.(*ast.CallNode); ok {
+			if id, ok := call.Callee.(*ast.IdentifierNode); ok && id.Value == "u" {
+				if len(call.Arguments) != 1 {
+					dynamic = true
+				} else if _, ok := call.Arguments[0].(*ast.StringNode); !ok {
+					dynamic = true
+				}
+			}
+		}
+		// Only coefficients directly pricing a measurement may vary.
+		// A multiplier in a selection condition changes the billing tiers.
+		if call, ok := node.(*ast.CallNode); ok && len(call.Arguments) == 2 {
+			if id, ok := call.Callee.(*ast.IdentifierNode); ok && id.Value == "tier" {
+				normalizeTaskCoefficient(call.Arguments[1])
+			}
+		}
+		return false
+	})
+	normalizeTaskCoefficient(tree.Node)
+	if dynamic {
+		return ""
+	}
+	if _, err := billingexpr.CompileFromCache(rule.Expr); err != nil || len(billingexpr.UsedUsageKeys(rule.Expr)) == 0 || billingexpr.UsesChatQuantities(rule.Expr) {
+		return ""
+	}
+	// Sort the field names explicitly. Map iteration and display labels must
+	// never invalidate an approval.
+	fields := []any{}
+	for _, name := range slices.Sorted(maps.Keys(billingexpr.UsedUsageKeys(rule.Expr))) {
+		f := rule.Fields[name]
+		fields = append(fields, []any{name, f.Type, f.Unit, slices.Sorted(slices.Values(f.Enum))})
+	}
+	return TaskDigest([]any{input.UpstreamID, input.Group, input.Model, rule.Branch, v, tree.Node.String(), fields, input.Endpoints, input.Ordinary})
+}
+
+func normalizeTaskCoefficient(n ast.Node) {
+	mul, ok := n.(*ast.BinaryNode)
+	if !ok || mul.Operator != "*" {
+		return
+	}
+	call, ok := mul.Left.(*ast.CallNode)
+	if !ok {
+		return
+	}
+	if id, ok := call.Callee.(*ast.IdentifierNode); !ok || id.Value != "u" {
+		return
+	}
+	switch price := mul.Right.(type) {
+	case *ast.IntegerNode:
+		if price.Value <= 0 {
+			return
+		}
+	case *ast.FloatNode:
+		if price.Value <= 0 {
+			return
+		}
+	default:
+		return
+	}
+	mul.Right = &ast.IntegerNode{Value: 1}
+}
+
+func TaskFieldIssues(rule TaskRule, local map[string]jsplugin.UsageFieldSchema) []string {
+	var issues []string
+	for _, key := range slices.Sorted(maps.Keys(billingexpr.UsedUsageKeys(rule.Expr))) {
+		expected, declared := rule.Fields[key]
+		actual, available := local[key]
+		switch {
+		case !available:
+			issues = append(issues, key+" (missing)")
+		case !declared:
+			issues = append(issues, key+" (upstream)")
+		case expected.Type != actual.Type || expected.Unit != actual.Unit ||
+			!slices.Equal(slices.Sorted(slices.Values(expected.Enum)), slices.Sorted(slices.Values(actual.Enum))):
+			issues = append(issues, key+" ("+actual.Unit+" / "+expected.Unit+")")
+		}
+	}
+	return issues
+}
+
+func TaskPluginDigest(plugin *jsplugin.LoadedPlugin) (string, error) {
+	if jsplugin.DefaultRegistry.ActiveOverridePlugins()[plugin.Meta.Key] != nil {
+		row, err := model.GetTaskPluginVersion(plugin.Meta.Key, "")
+		if err != nil || !row.Enabled || row.Version != plugin.Meta.Version {
+			return "", errors.New("plugin runtime changed")
+		}
+		if fmt.Sprintf("%x", sha256.Sum256([]byte(row.Source))) != row.SourceHash {
+			return "", errors.New("task plugin digest mismatch")
+		}
+		return row.SourceHash, nil
+	}
+	source, err := plugins.Source(plugin.Meta.Key)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(source))), nil
+}
+
+func TaskProtocols(meta jsplugin.Meta, name string) []string {
+	var names []string
+	for _, protocol := range meta.Protocols {
+		if len(protocol.Models) == 0 || slices.Contains(protocol.Models, name) {
+			names = append(names, protocol.Name)
+		}
+	}
+	if slices.ContainsFunc(meta.Routes, func(route jsplugin.Route) bool { return taskSubmitRoute(route, name) }) {
+		names = append(names, "native")
+	}
+	return names
+}
+
+func taskSubmitRoute(route jsplugin.Route, name string) bool {
+	return (route.Type == jsplugin.RouteTypeSubmit || route.Type == jsplugin.RouteTypeDynamic) &&
+		(len(route.Models) == 0 || slices.Contains(route.Models, name))
+}
+
+// A manifest alone does not prove that a submit handler is installed. Check
+// the same generation and model index that the request middleware will use.
+func TaskSubmitRouteReady(g *jsplugin.RoutingGeneration, key, name, protocol string) bool {
+	if protocol == "native" {
+		return slices.ContainsFunc(g.Routes(), func(binding jsplugin.RouteBinding) bool {
+			return binding.Plugin.Meta.Key == key && taskSubmitRoute(binding.Route, name)
+		})
+	}
+	definition, ok := jsplugin.HostProtocol(protocol)
+	if !ok {
+		return false
+	}
+	found := false
+	for _, operation := range definition.Operations {
+		if operation.ModelField == "" {
+			continue
+		}
+		for _, method := range operation.Methods {
+			candidates := g.LookupEndpointCandidates(method, operation.Path, name)
+			if !slices.ContainsFunc(candidates, func(b jsplugin.ProtocolBinding) bool {
+				return b.Protocol == protocol && b.Plugin.Meta.Key == key
+			}) {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
+}
+
+func taskChannelSetting(ch *model.Channel) (dto.ChannelSettings, bool) {
+	var s dto.ChannelSettings
+	if ch.Setting != nil && *ch.Setting != "" && common.UnmarshalJsonStr(*ch.Setting, &s) != nil {
+		return s, false
+	}
+	return s, true
+}
+
+func TaskChannelMatches(input TaskPriceInput, up operation_setting.UpstreamPriceSyncUpstream, ch *model.Channel) bool {
+	if ch.Id != input.ChannelID || input.UpstreamID != up.ID {
+		return false
+	}
+	for _, binding := range operation_setting.UpstreamPriceSyncChannels() {
+		if binding.ChannelID != input.ChannelID {
+			continue
+		}
+		if binding.UpstreamID != "" && binding.UpstreamID != up.ID || binding.UpstreamGroup != input.Group {
+			return false
+		}
+		return len(ch.GetGroups()) == 1 && strings.TrimRight(ch.GetBaseURL(), "/") == up.BaseURL &&
+			(ch.GetModelMapping() == "" || ch.GetModelMapping() == "{}")
+	}
+	return false
+}
+
+func CheckTaskPrice(input TaskPriceInput, entry model.ModelPricingEntry) (r TaskPriceResult) {
+	r.Input = input
+	r.State = "unknown"
+	if input.Model == "" || len(input.Model) > 191 || input.Model != strings.TrimSpace(input.Model) || strings.ContainsAny(input.Model, ",\r\n") ||
+		input.Group == "" || len(input.Group) > 191 || len(input.Rules) == 0 || len(input.Rules) > 32 {
+		return
+	}
+	up, ok := TaskSource(input.UpstreamID)
+	if !ok {
+		return
+	}
+	policy, err := model.GetPriceSyncTaskPolicy(TaskScope(up.ID, input.Group, input.Model))
+	if err != nil {
+		return
+	}
+	r.Managed = policy.Scope != ""
+	r.Policy = policy
+	r.Version = entry.Version
+	var channelSetting dto.ChannelSettings
+	if input.ChannelID != 0 {
+		ch, err := model.GetChannelById(input.ChannelID, false)
+		if err != nil || !TaskChannelMatches(input, up, ch) {
+			return
+		}
+		channelSetting, ok = taskChannelSetting(ch)
+		if !ok {
+			return
+		}
+		r.Channel = ch
+		if ch.Type != constant.ChannelTypeNewAPI {
+			r.State = "protocol_mismatch"
+			return
+		}
+	} else if !up.AutoCreate || slices.Contains(up.ExcludedGroups, input.Group) || input.Group == "auto" {
+		return
+	}
+	if input.ChannelID == 0 {
+		tmpl := operation_setting.UpstreamPriceSyncAutoChannel{Type: constant.ChannelTypeNewAPI}
+		if up.AutoChannel != nil {
+			tmpl = *up.AutoChannel
+		} else {
+			common.OptionMapRWMutex.RLock()
+			raw := common.OptionMap[operation_setting.UpstreamPriceSyncAutoChannelOptionKey]
+			common.OptionMapRWMutex.RUnlock()
+			if raw != "" && common.UnmarshalJsonStr(raw, &tmpl) != nil {
+				return
+			}
+		}
+		channelType := tmpl.Type
+		if override, ok := tmpl.GroupTypes[input.Group]; ok {
+			channelType = override
+		}
+		if channelType != constant.ChannelTypeNewAPI {
+			r.State = "protocol_mismatch"
+			return
+		}
+	}
+	r.Contracts = map[string]string{}
+	for _, rule := range input.Rules {
+		if _, exists := r.Contracts[rule.Branch]; exists || len(rule.Branch) > 128 {
+			r.State = "invalid_rule"
+			return
+		}
+		r.Contracts[rule.Branch] = taskContract(rule, input)
+		if len(input.Rules) == 1 && r.Contracts[rule.Branch] != "" {
+			r.Adapter = TaskAdapterFor(input.Model, rule)
+		}
+	}
+	generation := jsplugin.DefaultRegistry.Generation()
+	candidates := generation.PluginsByModel(input.Model)
+	r.Plugin = policy.Plugin
+	if !r.Managed {
+		switch len(candidates) {
+		case 0:
+			if alias, found := model.ResolveTaskModelAlias(generation, input.Model); found {
+				r.Plugin = alias.PluginKey
+				r.State = "alias_review"
+			} else {
+				r.State = "plugin_missing"
+			}
+			return
+		case 1:
+			r.Plugin = candidates[0].Meta.Key
+		default:
+			r.State = "branch_ambiguous"
+			return
+		}
+	} else if !policy.Enabled {
+		r.State = "stopped"
+		return
+	}
+	// A previous channel's failure must not delist a replacement channel.
+	if r.Managed && ((policy.VerifiedChannel != 0 && policy.VerifiedChannel != input.ChannelID) ||
+		(policy.BoundChannel != 0 && policy.BoundChannel != input.ChannelID)) {
+		r.State = "binding_required"
+		return
+	}
+	if r.Managed && policy.AddressHash != TaskDigest(up.BaseURL) {
+		r.State = "verification_required"
+		return
+	}
+	if policy.RequiresReview() {
+		r.State = "verification_required"
+		// A plain HTTP 404 can also come from a proxy or a missing route.
+		r.Unsafe = policy.JobState != "image_submit_404" && policy.VerifiedChannel != 0 &&
+			channelSetting.BindsTaskPlugin(policy.Plugin)
+		r.Issues = []string{policy.JobState}
+		return
+	}
+	branch := policy.Branch
+	if !r.Managed && len(input.Rules) > 1 {
+		r.State = "branch_ambiguous"
+		return
+	}
+	if !r.Managed && len(input.Rules) == 1 {
+		branch = input.Rules[0].Branch
+	}
+	r.Branch = branch
+	pos := slices.IndexFunc(input.Rules, func(rule TaskRule) bool { return rule.Branch == branch })
+	if pos < 0 {
+		r.State = "branch_ambiguous"
+		return
+	}
+	r.Rule = input.Rules[pos]
+	r.PriceHash = TaskDigest(r.Rule.Expr)
+	if r.Contracts[branch] == "" {
+		r.State = "invalid_rule"
+		return
+	}
+	if r.Managed && policy.Contract != r.Contracts[branch] {
+		r.State = "verification_required"
+		return
+	}
+	var channelHash string
+	if ch := r.Channel; ch != nil {
+		channelHash = TaskDigest([]any{ch.Id, ch.Type, ch.Status, ch.Models, ch.Group, ch.GetBaseURL(), ch.GetModelMapping(), ch.Setting})
+	}
+	r.Plan = TaskDigest([]any{policy.Scope, policy.Revision, entry.Version, r.PriceHash, input.ChannelID, channelHash, policy.Digest, policy.Contract})
+	plugin, found := generation.Get(r.Plugin)
+	if !found {
+		r.State = "plugin_missing"
+		if !r.Managed || !policy.Install {
+			return
+		}
+		if setting.IsTaskPluginFactoryDisabled(policy.Plugin) {
+			r.State = "stopped"
+			return
+		}
+		installed, err := model.ListTaskPluginVersions(policy.Plugin)
+		if err != nil {
+			r.State = "unknown"
+			return
+		}
+		if len(installed) > 0 {
+			r.State = "stopped"
+			return
+		}
+		r.State = "prepare"
+		if policy.JobState != "" {
+			r.Issues = []string{policy.JobState}
+		}
+		return
+	}
+	if !slices.Contains(plugin.Meta.Models, input.Model) || !plugin.Meta.HasTaskPart() || !plugin.Meta.SupportsUpstream(jsplugin.UpstreamKindNewAPI) {
+		r.State = "protocol_mismatch"
+		return
+	}
+	r.PluginVersion = plugin.Meta.Version
+	r.Protocols = TaskProtocols(plugin.Meta, input.Model)
+	r.SHA256, err = TaskPluginDigest(plugin)
+	if err != nil {
+		return
+	}
+	if r.Managed && (policy.Digest != r.SHA256 || policy.Version != r.PluginVersion || !slices.Contains(r.Protocols, policy.Protocol)) {
+		r.State = "verification_required"
+		return
+	}
+	if r.Managed && !TaskSubmitRouteReady(generation, r.Plugin, input.Model, policy.Protocol) {
+		r.State = "protocol_mismatch"
+		return
+	}
+	schema, _ := plugin.Meta.UsageForModel(input.Model)
+	r.Issues = TaskFieldIssues(r.Rule, schema)
+	if len(r.Issues) > 0 {
+		r.State = "usage_mismatch"
+		r.Unsafe = r.Managed
+		return
+	}
+	if !billing_setting.TaskExprCompatible(r.Rule.Expr, schema) || !billing_setting.TaskPriceExpr(r.Rule.Expr, true, plugin.Meta.RelaysModel(input.Model)) || billing_setting.SmokeTestTaskExpr(r.Rule.Expr, schema) != nil {
+		r.State = "invalid_rule"
+		return
+	}
+	if !r.Managed {
+		r.State = "approval_required"
+		if r.Channel != nil && !channelSetting.BindsTaskPlugin(r.Plugin) {
+			r.State = "binding_required"
+		}
+		return
+	}
+	if r.Channel == nil {
+		if !policy.Bind {
+			r.State = "binding_required"
+			return
+		}
+		r.State = "candidate"
+		return
+	}
+	ch := r.Channel
+	bound := channelSetting.BindsTaskPlugin(r.Plugin)
+	if !bound && (!policy.Bind || policy.BoundChannel != 0 || policy.VerifiedChannel != 0) {
+		r.State = "binding_required"
+		return
+	}
+	// Adding a driver can change routing for other models already on sale.
+	if !bound {
+		if len(channelSetting.TaskExtendPluginKeys) >= 32 {
+			r.State = "binding_limit"
+			return
+		}
+		for _, name := range ch.GetModels() {
+			if name != input.Model && slices.Contains(plugin.Meta.Models, name) {
+				r.State = "route_conflict"
+				return
+			}
+		}
+	}
+	for _, other := range candidates {
+		if other.Meta.Key != r.Plugin && channelSetting.BindsTaskPlugin(other.Meta.Key) {
+			r.State = "branch_ambiguous"
+			return
+		}
+	}
+	overrides, _ := entry.Configured[billing_setting.PluginBillingExprOption].(map[string]any)
+	existing, _ := overrides[r.Plugin].(string)
+	if existing != policy.LastExpr {
+		r.State = "price_conflict"
+		return
+	}
+	if existing != r.Rule.Expr {
+		// Overrides are global. Do not change an unrelated seller's actual rate.
+		var sellers []model.Channel
+		if err := model.DB.Select("id", "type", "setting", "models").Where("id <> ?", ch.Id).Find(&sellers).Error; err != nil {
+			return
+		}
+		for _, seller := range sellers {
+			if !slices.Contains(seller.GetModels(), input.Model) {
+				continue
+			}
+			s, valid := taskChannelSetting(&seller)
+			if !valid || s.BindsTaskPlugin(r.Plugin) || slices.Contains(plugin.Meta.ChannelTypes, seller.Type) {
+				r.State = "price_conflict"
+				return
+			}
+		}
+		next := map[string]any{}
+		maps.Copy(next, overrides)
+		next[r.Plugin] = r.Rule.Expr
+		draft := maps.Clone(entry.Configured)
+		if draft == nil {
+			draft = model.PricingValues{}
+		}
+		draft[billing_setting.PluginBillingExprOption] = next
+		if err := model.ValidateModelPricing(input.Model, draft); err != nil {
+			r.State = "invalid_rule"
+			return
+		}
+		r.Change = model.ModelPricingChange{ModelName: input.Model, ExpectedVersion: entry.Version, Pricing: draft}
+		r.State = "price"
+		return
+	}
+	effective, override, valid := billing_setting.ResolveTaskBillingExpr(r.Plugin, input.Model, "")
+	if !valid || !override || effective != r.Rule.Expr {
+		return
+	}
+	r.State = "publish"
+	if bound && policy.VerifiedChannel == ch.Id && slices.Contains(ch.GetModels(), input.Model) {
+		r.State = "synced"
+	}
+	return
+}

@@ -111,6 +111,8 @@ func GetOptions(c *gin.Context) {
 	options = append(options, &model.Option{
 		Key: "ResendKeyConfigured", Value: strconv.FormatBool(strings.TrimSpace(common.OptionMap["ResendApiKey"]) != ""),
 	}, &model.Option{
+		Key: "PriceSyncTaskProtocol", Value: "1",
+	}, &model.Option{
 		Key: operation_setting.UpstreamPriceSyncConfigRevisionKey, Value: operation_setting.UpstreamPriceSyncConfigRevision(),
 	})
 	common.OptionMapRWMutex.Unlock()

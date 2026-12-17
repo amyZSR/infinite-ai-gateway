@@ -827,6 +827,10 @@ func AddChannel(c *gin.Context) {
 		return
 	}
 
+	if middleware.PriceSyncWriteLocked(c) && addChannelRequest.Channel != nil && addChannelRequest.Channel.Status != common.ChannelStatusManuallyDisabled {
+		taskFailure(c, 403, "TASK_CHANNEL_MUST_START_DISABLED")
+		return
+	}
 	// Binding a plugin needs the same permission on a New API channel as the
 	// type-61 channel dedicated to it.
 	if addChannelRequest.Channel != nil &&
@@ -1261,6 +1265,19 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if middleware.PriceSyncWriteLocked(c) {
+		var added []string
+		existing := originChannel.GetModels()
+		for _, name := range channel.GetModels() {
+			if !slices.Contains(existing, name) {
+				added = append(added, name)
+			}
+		}
+		if protected, err := model.PriceSyncTaskProtected(added); err != nil || protected {
+			taskFailure(c, 409, "TASK_PRICE_PROTECTED")
+			return
+		}
+	}
 	originProxy := originChannel.GetSetting().Proxy
 	proxyChanged := false
 	_, settingProvided := requestData["setting"]
@@ -1499,6 +1516,10 @@ func UpdateChannelStatus(c *gin.Context) {
 	req := ChannelStatusRequest{}
 	if err := c.ShouldBindJSON(&req); err != nil || !isManageableChannelStatus(req.Status) {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if req.Status == common.ChannelStatusEnabled && middleware.PriceSyncWriteLocked(c) && !canEnableTaskChannel(id) {
+		taskFailure(c, 409, "TASK_CHANNEL_PENDING")
 		return
 	}
 	var changed bool

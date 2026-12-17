@@ -32,6 +32,7 @@ import (
 )
 
 type TaskSubmitResult struct {
+	VideoReceipt   *model.TaskVideoReceipt
 	UpstreamTaskID string
 	TaskData       []byte
 	ClientResponse any
@@ -391,6 +392,9 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	// or 202 Accepted, and parseSubmitResponse receives the exact status code.
 	if resp.StatusCode/100 != 2 {
 		responseBody, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode == http.StatusNotFound && info.ChannelType == constant.ChannelTypeNewAPI {
+			service.ReviewImageSubmit404(info.ChannelId, string(platform), modelName, responseBody)
+		}
 		return nil, service.TaskErrorWrapper(fmt.Errorf("%s", string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)
 	}
 
@@ -434,6 +438,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	info.PriceData.Quota = finalQuota
 
 	return &TaskSubmitResult{
+		VideoReceipt:   service.NewTaskVideoReceipt(info, string(platform), resp.Header),
 		UpstreamTaskID: parsed.UpstreamTaskID,
 		TaskData:       parsed.TaskData,
 		ClientResponse: parsed.ClientResponse,

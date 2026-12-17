@@ -628,6 +628,10 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 }
 
 func UpdateModelPricing(changes []ModelPricingChange) error {
+	return updateModelPricing(changes, nil)
+}
+
+func updateModelPricing(changes []ModelPricingChange, commit func(*gorm.DB) error) error {
 	if len(changes) == 0 {
 		return errors.New("select model pricing changes before saving")
 	}
@@ -641,7 +645,7 @@ func UpdateModelPricing(changes []ModelPricingChange) error {
 			return ErrModelPricingConflict
 		}
 	}
-	return mutateModelPricingOptions(func(_ *gorm.DB, values map[string]map[string]any) error {
+	return mutateModelPricingOptions(func(tx *gorm.DB, values map[string]map[string]any) error {
 		defaults := defaultPricingMaps()
 		for _, change := range changes {
 			previous := modelPricingValues(values, change.ModelName)
@@ -656,6 +660,9 @@ func UpdateModelPricing(changes []ModelPricingChange) error {
 				return err
 			}
 			replaceModelPricing(values, change.ModelName, pricing)
+		}
+		if commit != nil {
+			return commit(tx)
 		}
 		return nil
 	})

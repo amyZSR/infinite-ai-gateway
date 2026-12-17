@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -17,8 +18,10 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -71,6 +74,141 @@ func priceSyncRevision(t *testing.T) string {
 	require.True(t, response.Success)
 	require.Len(t, response.Data.Revision, 32)
 	return response.Data.Revision
+}
+
+func TestPriceSyncTaskFromApprovalToPublication(t *testing.T) {
+	setupUpstreamPriceSyncTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.TaskPlugin{}, &model.PriceSyncTaskPolicy{}, &model.SystemTask{}, &model.Task{}))
+	address := "https://upstream.example"
+	setting := `{"unrelated":"preserved","future_id":9007199254740993}`
+	ch := model.Channel{Id: 1, Name: "example", Type: 60, Models: "example-text", BaseURL: &address, Group: "demo", Setting: &setting, Status: 1}
+	require.NoError(t, model.DB.Create(&ch).Error)
+	common.OptionMap[operation_setting.UpstreamPriceSyncUpstreamsOptionKey] = `[{"id":"demo","base_url":"https://upstream.example","enabled":true}]`
+	common.OptionMap[operation_setting.UpstreamPriceSyncChannelsOptionKey] = `[{"channel_id":1,"upstream_id":"demo","upstream_group":"demo","auto_apply":true}]`
+	common.OptionMap[operation_setting.UpstreamPriceSyncLockedOptionKey] = "false"
+	common.OptionMap[operation_setting.UpstreamPriceSyncEnabledOptionKey] = "true"
+	rule := service.TaskRule{Mode: "tiered_expr", Expr: `tier("video",u("seconds") * 0.02)`, Fields: map[string]jsplugin.UsageFieldSchema{"seconds": {Type: "number", Unit: "second"}}}
+	input := service.TaskPriceInput{Model: "example-task-video", UpstreamID: "demo", Group: "demo", ChannelID: 1, Rules: []service.TaskRule{rule}}
+	check := func() service.TaskPriceResult {
+		snap, err := model.GetModelPricingSnapshot([]string{input.Model})
+		require.NoError(t, err)
+		return service.CheckTaskPrice(input, snap.Entries[0])
+	}
+	first := check()
+	require.Equal(t, "plugin_missing", first.State)
+	require.NotNil(t, first.Adapter)
+	p := model.PriceSyncTaskPolicy{Scope: service.TaskScope("demo", "demo", input.Model), UpstreamID: "demo", GroupName: "demo", ModelName: input.Model, Plugin: first.Adapter.Key, Version: first.Adapter.Version, Digest: first.Adapter.Digest, Protocol: first.Adapter.Protocol, AddressHash: service.TaskDigest(address), Contract: first.Contracts[""], Enabled: true, Bind: true, Install: true, Evidence: "fixture"}
+	require.NoError(t, model.SavePriceSyncTaskPolicy(p))
+	prep := check()
+	require.Equal(t, "prepare", prep.State)
+	claimed, err := model.ClaimPriceSyncInstall(prep.Policy)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	claimed, err = model.ClaimPriceSyncInstall(prep.Policy)
+	require.NoError(t, err)
+	require.False(t, claimed)
+	require.True(t, taskRatioAllowed(taskWriteRequest{Item: input, TargetRatio: 1.3, UpstreamRatio: 1}, 1.3))
+	require.False(t, taskRatioAllowed(taskWriteRequest{Item: input, TargetRatio: 1, UpstreamRatio: 1}, 1.3))
+	runPriceSyncInstall(prep.Policy, rule, input, "expired")
+	require.Equal(t, "approval_changed", check().Policy.JobState)
+	require.Equal(t, "prepare", check().State)
+	runPriceSyncInstall(prep.Policy, rule, input, taskSettingsRevision())
+	t.Cleanup(func() {
+		model.DB.Where(&model.TaskPlugin{Key: p.Plugin}).Delete(&model.TaskPlugin{})
+		SyncTaskPluginsOnceContext(context.Background())
+	})
+	priced := check()
+	require.Equal(t, "price", priced.State, "install state %s", priced.Policy.JobState)
+	require.NoError(t, model.ApplyPriceSyncTaskPrice(priced.Policy, priced.Change, rule.Expr))
+	require.ErrorIs(t, model.ApplyPriceSyncTaskPrice(priced.Policy, priced.Change, rule.Expr), model.ErrModelPricingConflict)
+	ready := check()
+	require.Equal(t, "publish", ready.State)
+	require.NoError(t, model.PublishPriceSyncTask(ready.Policy, ready.Channel, ready.Version, func(channel *model.Channel) error { return validateChannel(channel, false) }))
+	published := check()
+	require.Equal(t, "synced", published.State)
+	require.True(t, canEnableTaskChannel(ch.Id))
+	require.Equal(t, ready.Policy.Revision+1, published.Policy.Revision)
+	require.Error(t, model.PublishPriceSyncTask(ready.Policy, published.Channel, ready.Version, nil))
+	for _, state := range []string{"image_submit_404", "upstream_model_unavailable", "usage_unverified"} {
+		require.NoError(t, model.DB.Model(&model.PriceSyncTaskPolicy{}).Where("scope = ?", p.Scope).Update("job_state", state).Error)
+		blocked := check()
+		require.Equal(t, "verification_required", blocked.State)
+		require.Equal(t, state != "image_submit_404", blocked.Unsafe)
+		require.False(t, canEnableTaskChannel(ch.Id))
+		require.ErrorIs(t, model.PublishPriceSyncTask(published.Policy, published.Channel, published.Version, nil), model.ErrModelPricingConflict)
+	}
+	require.NoError(t, model.DB.Model(&model.PriceSyncTaskPolicy{}).Where("scope = ?", p.Scope).Update("job_state", "").Error)
+	bindingsKey := operation_setting.UpstreamPriceSyncChannelsOptionKey
+	original := common.OptionMap[bindingsKey]
+	for _, changed := range []string{
+		strings.Replace(original, `"upstream_group":"demo"`, `"upstream_group":"other"`, 1),
+		strings.Replace(original, `"auto_apply":true`, `"auto_apply":false`, 1),
+	} {
+		common.OptionMap[bindingsKey] = changed
+		require.False(t, canEnableTaskChannel(ch.Id))
+	}
+	common.OptionMap[bindingsKey] = original
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", ch.Id).Update("model_mapping", `{"example-task-video":"other"}`).Error)
+	require.False(t, canEnableTaskChannel(ch.Id))
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", ch.Id).Update("model_mapping", nil).Error)
+	require.True(t, canEnableTaskChannel(ch.Id))
+	require.Contains(t, *published.Channel.Setting, "preserved")
+	require.Contains(t, *published.Channel.Setting, "9007199254740993")
+	require.True(t, service.TaskSubmitRouteReady(jsplugin.DefaultRegistry.Generation(), p.Plugin, input.Model, p.Protocol))
+	require.False(t, service.TaskSubmitRouteReady(jsplugin.DefaultRegistry.Generation(), p.Plugin, input.Model, "openai_image"))
+	require.True(t, published.Channel.GetSetting().BindsTaskPlugin(p.Plugin))
+	require.ElementsMatch(t, []string{input.Model, "example-text"}, published.Channel.GetModels())
+	expr, override, ok := billing_setting.ResolveTaskBillingExpr(p.Plugin, input.Model, "")
+	require.True(t, ok && override)
+	require.Equal(t, rule.Expr, expr)
+	// The model plaza reads the public pricing snapshot, not the management draft.
+	listed := false
+	for _, item := range model.GetPricing() {
+		if item.ModelName != input.Model {
+			continue
+		}
+		require.Contains(t, item.EnableGroup, "demo")
+		require.Len(t, item.BillingPluginVariants, 1)
+		require.Equal(t, p.Plugin, item.BillingPluginVariants[0].PluginKey)
+		require.Equal(t, rule.Expr, item.BillingPluginVariants[0].BillingExpr)
+		listed = true
+	}
+	require.True(t, listed)
+	// The operator has removed the plugin. An old approval cannot bind it again.
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", ch.Id).Update("setting", setting).Error)
+	require.Equal(t, "binding_required", check().State)
+	require.False(t, canEnableTaskChannel(ch.Id))
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", ch.Id).Update("setting", *published.Channel.Setting).Error)
+	require.Equal(t, "synced", check().State)
+	input.Rules[0].Expr = `tier("video",u("seconds") * 0.04)`
+	require.Equal(t, "price", check().State)
+	input.Rules[0].Fields["seconds"] = jsplugin.UsageFieldSchema{Type: "number", Unit: "credit"}
+	require.Equal(t, "verification_required", check().State)
+	input.Rules[0].Fields["seconds"] = jsplugin.UsageFieldSchema{Type: "number", Unit: "second"}
+	other := model.Channel{Id: 2, Name: "other", Type: 60, Models: input.Model, BaseURL: &address, Group: "other", Setting: published.Channel.Setting, Status: 1}
+	require.NoError(t, model.DB.Create(&other).Error)
+	require.ErrorIs(t, model.PublishPriceSyncTask(published.Policy, &other, published.Version, nil), model.ErrModelPricingConflict)
+	require.Equal(t, "price_conflict", check().State)
+	require.NoError(t, model.DB.Model(&model.PriceSyncTaskPolicy{}).Where("scope = ?", p.Scope).Update("job_state", "usage_unverified").Error)
+	require.True(t, check().Unsafe)
+	require.False(t, canEnableTaskChannel(ch.Id))
+	common.OptionMap[bindingsKey] = strings.Replace(original, `"channel_id":1`, `"channel_id":2`, 1)
+	input.ChannelID = other.Id
+	replacement := check()
+	require.Equal(t, "binding_required", replacement.State)
+	require.False(t, replacement.Unsafe)
+	require.False(t, canEnableTaskChannel(other.Id))
+	input.ChannelID = ch.Id
+	common.OptionMap[bindingsKey] = original
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", ch.Id).Update("setting", setting).Error)
+	require.False(t, check().Unsafe)
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", ch.Id).Update("setting", *published.Channel.Setting).Error)
+	stopped := check().Policy
+	stopped.Enabled = false
+	require.NoError(t, model.SavePriceSyncTaskPolicy(stopped))
+	require.ErrorIs(t, model.SavePriceSyncTaskPolicy(stopped), model.ErrModelPricingConflict)
+	require.Equal(t, "stopped", check().State)
+	require.False(t, canEnableTaskChannel(ch.Id))
 }
 
 func TestUpdateOptionValidatesUpstreamPriceSyncSettings(t *testing.T) {

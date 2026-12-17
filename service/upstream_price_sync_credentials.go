@@ -46,12 +46,14 @@ const (
 // token: its grant and lifetime are fixed on the server, so the proof binds no
 // context and serves no other token.
 const VerificationScopePriceSyncTokenGenerate = "price_sync.token.generate"
+const VerificationScopePriceSyncTask = "price_sync.task.approve"
 
 func init() {
 	// No access token obtains this proof: the token is replaced from a browser
 	// session only. Registered here rather than in the table, which stays as
 	// upstream has it.
 	accessTokenVerificationScopes[VerificationScopePriceSyncTokenGenerate] = ""
+	accessTokenVerificationScopes[VerificationScopePriceSyncTask] = ""
 }
 
 // PriceSyncTokenScopes is the grant of the service's token: settings, channels

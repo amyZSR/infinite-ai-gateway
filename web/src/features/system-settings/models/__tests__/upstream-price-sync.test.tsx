@@ -202,6 +202,9 @@ beforeEach(() => {
         },
       }
     }
+    if (url === '/api/option/price_sync/task_policy') {
+      return { data: { success: true, data: [] } }
+    }
     if (url === '/api/option/price_sync/credentials') {
       return {
         data: {
@@ -533,6 +536,68 @@ describe('Upstream price sync layout', () => {
 })
 
 describe('Upstream price sync report', () => {
+  function renderTaskReport() {
+    if (!REPORT) throw new Error('Missing fixture')
+    return renderPriceSync(SYNCED, {
+      ...REPORT,
+      task_pricing: {
+        total: 1,
+        checked_at: 1765000300,
+        rows: [
+          {
+            group: 'demo',
+            model: 'example-video',
+            channel_id: 3,
+            upstream_id: 'main',
+            state: 'plugin_missing',
+            contracts: { '': 'a'.repeat(64) },
+            usage: { '': 'seconds (second)' },
+            adapter: {
+              plugin: 'example',
+              plugin_version: '1.0.0',
+              protocol: 'openai_video',
+              sha256: 'a'.repeat(64),
+            },
+          },
+        ],
+      },
+    })
+  }
+  it('rechecks a reported task without applying pricing or approving a plugin', async () => {
+    const request = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = renderTaskReport()
+    await user.click(
+      screen.getByRole('button', { name: 'Recheck task pricing' })
+    )
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
+    expect(sentCommand(request)).toMatchObject({ action: 'recheck_task' })
+  })
+
+  it('requires settlement evidence even for a built-in adapter', async () => {
+    const request = vi.spyOn(api, 'put')
+    const user = renderTaskReport()
+    await user.click(screen.getByRole('button', { name: /^Edit$/ }))
+    await user.click(screen.getByRole('button', { name: 'Task pricing' }))
+    expect(await screen.findByText('example-video')).toBeInTheDocument()
+    const review = await screen.findByRole('button', { name: 'Review' })
+    await waitFor(() => expect(review).toBeEnabled())
+    await user.click(review)
+    expect(await screen.findByText('seconds (second)')).toBeInTheDocument()
+    await user.click(
+      await screen.findByRole('button', { name: 'Use built-in adapter' })
+    )
+    const submit = screen.getByRole('button', { name: 'Continue' })
+    expect(submit).toBeDisabled()
+    await user.type(
+      screen.getByLabelText('Settlement test reference'),
+      'sample-1'
+    )
+    expect(submit).toBeEnabled()
+    expect(request).not.toHaveBeenCalled()
+  })
+
   it('shows an alert in words', () => {
     renderPriceSync()
 

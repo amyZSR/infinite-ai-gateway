@@ -57,6 +57,7 @@ import {
   type PriceSyncSettings,
   type PriceSyncUpstream,
 } from './lib/upstream-price-sync'
+import { TaskPricePanel } from './task-price-panel'
 import { UpstreamPriceSyncTemplate } from './upstream-price-sync-template'
 
 // A new upstream gets an id that stays: its token and its synced channels
@@ -422,6 +423,14 @@ export function UpstreamPriceSyncUpstreams(
                       )}
                     </CollapsibleContent>
                   </Collapsible>
+                  {props.report?.task_pricing && (
+                    <TaskPricePanel
+                      source={upstream.id}
+                      rows={props.report.task_pricing.rows.filter(
+                        (r) => r.upstream_id === upstream.id
+                      )}
+                    />
+                  )}
                   <div>
                     <Button
                       type='button'

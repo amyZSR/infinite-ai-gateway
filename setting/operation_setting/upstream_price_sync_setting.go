@@ -93,7 +93,7 @@ var UpstreamPriceSyncNotifyTypes = []string{"prices", "models", "channels", "rel
 // changes before mailing them: one day.
 const upstreamPriceSyncMaxDigestMinutes = 24 * 60
 
-var upstreamPriceSyncActions = []string{"check", "apply", "confirm_removals", "acknowledge_alerts", "accept_drop", "test_notify"}
+var upstreamPriceSyncActions = []string{"check", "apply", "confirm_removals", "acknowledge_alerts", "accept_drop", "test_notify", "recheck_task"}
 
 var upstreamPriceSyncIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 

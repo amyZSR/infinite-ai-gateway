@@ -631,6 +631,11 @@ func TestPriceSyncTokenMakesOnlyTheServiceChanges(t *testing.T) {
 	router := gin.New()
 	router.PUT("/api/option/", RootAuth(), ok)
 	router.PATCH("/api/option/model_pricing", RootAuth(), ok)
+	router.GET("/api/option/price_sync/task_policy", RootAuth(), ok)
+	router.PUT("/api/option/price_sync/task_policy", RootAuth(), ok)
+	router.POST("/api/option/price_sync/task_check", RootAuth(), ok)
+	router.POST("/api/option/price_sync/task_apply", RootAuth(), ok)
+	router.POST("/api/option/price_sync/task_prepare", RootAuth(), ok)
 	router.POST("/api/channel/", RootAuth(), ok)
 	router.PUT("/api/channel/", RootAuth(), ok)
 	router.POST("/api/channel/:id/status", RootAuth(), ok)
@@ -642,6 +647,11 @@ func TestPriceSyncTokenMakesOnlyTheServiceChanges(t *testing.T) {
 		name, method, path, body string
 		status                   int
 	}{
+		{name: "read approval", method: http.MethodGet, path: "/api/option/price_sync/task_policy", status: http.StatusForbidden},
+		{name: "grant approval", method: http.MethodPut, path: "/api/option/price_sync/task_policy", body: "{}", status: http.StatusForbidden},
+		{name: "inspect tasks", method: http.MethodPost, path: "/api/option/price_sync/task_check", body: "{}", status: http.StatusOK},
+		{name: "apply approved task", method: http.MethodPost, path: "/api/option/price_sync/task_apply", body: "{}", status: http.StatusOK},
+		{name: "install approved plugin", method: http.MethodPost, path: "/api/option/price_sync/task_prepare", body: "{}", status: http.StatusOK},
 		{name: "set the group ratios", method: http.MethodPut, path: "/api/option/", body: `{"key":"GroupRatio","value":"{}"}`, status: http.StatusOK},
 		{name: "write its report", method: http.MethodPut, path: "/api/option/", body: `{"key":"upstream_price_sync.report","value":"{}"}`, status: http.StatusOK},
 		{name: "change a payment setting", method: http.MethodPut, path: "/api/option/", body: `{"key":"PayAddress","value":"https://attacker.example"}`, status: http.StatusForbidden},
@@ -672,13 +682,17 @@ func TestPriceSyncTokenMakesOnlyTheServiceChanges(t *testing.T) {
 			if test.status != http.StatusForbidden {
 				return
 			}
-			assert.Contains(t, response.Body.String(), `"code":"ACCESS_TOKEN_INTERNAL_ONLY"`)
+			expectedCode, reason := "ACCESS_TOKEN_INTERNAL_ONLY", "internal_only_change"
+			if test.path == "/api/option/price_sync/task_policy" {
+				expectedCode, reason = "AUTH_SESSION_REQUIRED", "session_required"
+			}
+			assert.Contains(t, response.Body.String(), `"code":"`+expectedCode+`"`)
 			var audit model.AuditLog
 			require.NoError(t, model.LOG_DB.Where("category = ?", model.AuditCategoryAccessToken).Order("id desc").First(&audit).Error)
 			require.NotNil(t, audit.Other.Op)
 			params, err := common.Marshal(audit.Other.Op.Params)
 			require.NoError(t, err)
-			assert.Contains(t, string(params), `"failure_reason":"internal_only_change"`)
+			assert.Contains(t, string(params), `"failure_reason":"`+reason+`"`)
 		})
 	}
 }

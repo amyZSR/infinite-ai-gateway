@@ -595,6 +595,7 @@ export function priceSyncUpdates(
 }
 
 export type PriceSyncAction =
+  | 'recheck_task'
   | 'check'
   | 'apply'
   | 'confirm_removals'
@@ -709,7 +710,40 @@ export type PriceSyncRelayKey = {
   daily_usd: number | null
 }
 
+export type TaskPricePlugin = {
+  plugin: string
+  plugin_version: string
+  sha256: string
+  protocol: string
+}
+export type TaskPriceRow = Partial<TaskPricePlugin> & {
+  upstream_id: string
+  group: string
+  channel_id: number
+  model: string
+  state: string
+  managed?: boolean
+  branch?: string
+  contracts?: Record<string, string>
+  usage?: Record<string, string>
+  protocols?: string[]
+  issues?: string[]
+  adapter?: TaskPricePlugin
+}
+export type TaskPolicy = TaskPricePlugin & {
+  upstream_id: string
+  group: string
+  model: string
+  branch: string
+  contract: string
+  enabled: boolean
+  bind: boolean
+  install: boolean
+  evidence: string
+  revision: number
+}
 export type PriceSyncReport = {
+  task_pricing?: { total: number; checked_at: number; rows: TaskPriceRow[] }
   checked_at: number
   upstream_checked_at: number
   enabled: boolean
@@ -753,6 +787,18 @@ export function parsePriceSyncReport(raw: string): PriceSyncReport | null {
     items: list<PriceSyncRemoval['items'][number]>(removal.items),
   }))
   return {
+    task_pricing: report.task_pricing
+      ? {
+          total: Number(report.task_pricing.total) || 0,
+          checked_at: Number(report.task_pricing.checked_at) || 0,
+          rows: list<TaskPriceRow>(report.task_pricing.rows).filter(
+            (row) =>
+              row &&
+              typeof row.model === 'string' &&
+              typeof row.group === 'string'
+          ),
+        }
+      : undefined,
     checked_at: Number(report.checked_at) || 0,
     upstream_checked_at: Number(report.upstream_checked_at) || 0,
     enabled: report.enabled === true,
@@ -1013,6 +1059,12 @@ export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
       return t(
         'Channels are created automatically, but scheduled channel tests, disabling on failure or re-enabling on success are off in the channel health settings'
       )
+    case 'task_pricing':
+      return [
+        t('Task pricing'),
+        params.model,
+        priceSyncReasonText(t, String(params.reason)),
+      ].join(' · ')
     case 'model_blocked':
       return t(
         '{{model}} cannot be priced here ({{message}}) and was taken out of synced channels',
@@ -1071,6 +1123,38 @@ export function priceSyncIssueText(t: TFunction, issue: string) {
 
 export function priceSyncReasonText(t: TFunction, reason: string) {
   switch (reason) {
+    case 'plugin_missing':
+      return t('No matching plugin')
+    case 'approval_required':
+      return t('Approval required')
+    case 'binding_limit':
+    case 'binding_required':
+      return t('Plugin binding required')
+    case 'protocol_mismatch':
+      return t('Incompatible protocol')
+    case 'usage_mismatch':
+      return t('Incompatible usage fields')
+    case 'branch_ambiguous':
+    case 'alias_review':
+    case 'route_conflict':
+      return t('Check plugin routing')
+    case 'price_conflict':
+      return t('Price conflict')
+    case 'invalid_rule':
+      return t('Invalid pricing rule')
+    case 'verification_required':
+      return t('Verification required')
+    case 'stopped':
+      return t('Disabled')
+    case 'unknown':
+      return t('Check failed')
+    case 'candidate':
+    case 'publish':
+    case 'price':
+    case 'prepare':
+      return t('Pending')
+    case 'synced':
+      return t('Synced')
     case 'ratio_over_limit':
       return t('Ratio over limit')
     case 'moved':
