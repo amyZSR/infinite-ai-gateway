@@ -3,6 +3,7 @@ package controller
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"net"
@@ -21,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -209,6 +211,244 @@ func TestPriceSyncTaskFromApprovalToPublication(t *testing.T) {
 	require.ErrorIs(t, model.SavePriceSyncTaskPolicy(stopped), model.ErrModelPricingConflict)
 	require.Equal(t, "stopped", check().State)
 	require.False(t, canEnableTaskChannel(ch.Id))
+}
+
+func TestPriceSyncMissingGroupRemoval(t *testing.T) {
+	for _, mode := range []string{"exclusive", "shared", "pending", "rollback", "stale", "locked", "protected", "remapped", "lost_binding", "conflict", "multiple_groups", "auto_off"} {
+		t.Run(mode, func(t *testing.T) {
+			setupUpstreamPriceSyncTest(t)
+			require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.Task{}, &model.PriceSyncTaskPolicy{}, &model.SystemTask{}))
+			original := setting.UserUsableGroups2JSONString()
+			auto := setting.AutoGroups2JsonString()
+			t.Cleanup(func() {
+				require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(original))
+				require.NoError(t, setting.UpdateAutoGroupsByJsonString(auto))
+			})
+			address := "https://upstream.example"
+			group := "retired"
+			if mode == "protected" {
+				group = "default"
+			}
+			ch := model.Channel{Id: 7, Name: "example", Type: 60, Models: "demo", Group: group, BaseURL: &address, Status: 1}
+			if mode == "multiple_groups" {
+				ch.Group = "retired,other"
+			}
+			if mode == "remapped" {
+				mapping := `{"demo":"other"}`
+				ch.ModelMapping = &mapping
+			}
+			require.NoError(t, model.DB.Create(&ch).Error)
+			require.NoError(t, ch.AddAbilities(nil))
+			if mode == "shared" {
+				require.NoError(t, model.DB.Create(&model.Channel{Id: 9, Type: 60, Group: "other,retired", Status: 2}).Error)
+			}
+			if mode == "pending" {
+				require.NoError(t, model.DB.Create(&model.Task{ChannelId: 7, Status: model.TaskStatusInProgress}).Error)
+			}
+			policy := model.PriceSyncTaskPolicy{Scope: "test", UpstreamID: "demo", GroupName: "source", ModelName: "demo", Enabled: true, Revision: 1}
+			require.NoError(t, model.DB.Create(&policy).Error)
+			bindKey := operation_setting.UpstreamPriceSyncChannelsOptionKey
+			options := map[string]string{
+				operation_setting.UpstreamPriceSyncUpstreamsOptionKey: `[{"id":"demo","name":"Example","base_url":"https://upstream.example","enabled":true}]`,
+				operation_setting.UpstreamPriceSyncEnabledOptionKey:   "true",
+				operation_setting.UpstreamPriceSyncLockedOptionKey:    "false",
+				bindKey:      `[{"channel_id":7,"upstream_id":"demo","upstream_group":"source","auto_apply":true}]`,
+				"GroupRatio": `{"retired":1.3,"other":1}`, "UserUsableGroups": `{"retired":"demo","other":"other"}`,
+				"GroupGroupRatio": `{"vip":{"retired":1.1,"other":0.9}}`,
+				"group_ratio_setting.group_special_usable_group": `{"vip":{"+:retired":"example","+:other":"ok"}}`,
+				"AutoGroups": `["other","retired"]`,
+			}
+			if mode == "locked" {
+				options[operation_setting.UpstreamPriceSyncLockedOptionKey] = "true"
+			}
+			if mode == "auto_off" {
+				options[bindKey] = strings.Replace(options[bindKey], `"auto_apply":true`, `"auto_apply":false`, 1)
+			}
+			if mode == "conflict" {
+				options["group_ratio_setting.group_ratio"] = `{"retired":1.3,"other":2}`
+			}
+			if mode == "exclusive" {
+				common.OptionMap["group_ratio_setting.group_ratio"] = `{"default":1}`
+			}
+			for k, v := range options {
+				common.OptionMap[k] = v
+				require.NoError(t, model.DB.Create(&model.Option{Key: k, Value: v}).Error)
+			}
+			if mode == "rollback" {
+				require.NoError(t, model.DB.Exec("CREATE TRIGGER prevent_remove BEFORE DELETE ON channels BEGIN SELECT RAISE(ABORT,'example'); END").Error)
+			}
+			if mode == "lost_binding" {
+				require.NoError(t, model.DB.Where(map[string]any{"key": bindKey}).Delete(&model.Option{}).Error)
+			}
+			binding := operation_setting.UpstreamPriceSyncChannels()[0]
+			if mode == "stale" {
+				binding.UpstreamGroup = "changed"
+			}
+			up, ok := service.TaskSource("demo")
+			require.True(t, ok)
+			removed, shared, err := model.RemovePriceSyncGroup(binding, up, group)
+			var channels, abilities int64
+			require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", 7).Count(&channels).Error)
+			require.NoError(t, model.DB.Model(&model.Ability{}).Where("channel_id = ?", 7).Count(&abilities).Error)
+			after, getErr := model.GetPriceSyncTaskPolicy(policy.Scope)
+			require.NoError(t, getErr)
+			if mode != "exclusive" && mode != "shared" {
+				require.Error(t, err)
+				if mode == "pending" {
+					require.ErrorIs(t, err, model.ErrPriceSyncPendingTasks)
+				}
+				require.EqualValues(t, 1, channels)
+				require.EqualValues(t, len(ch.GetGroups()), abilities)
+				require.True(t, after.Enabled)
+				if mode != "lost_binding" {
+					require.Equal(t, options[bindKey], storedOption(t, bindKey))
+				} else {
+					var count int64
+					require.NoError(t, model.DB.Model(&model.Option{}).Where(map[string]any{"key": bindKey}).Count(&count).Error)
+					require.Zero(t, count)
+				}
+				require.Equal(t, options["GroupRatio"], storedOption(t, "GroupRatio"))
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, 7, removed.Id)
+			require.Zero(t, channels)
+			require.Zero(t, abilities)
+			require.False(t, after.Enabled)
+			require.JSONEq(t, "[]", storedOption(t, bindKey))
+			require.Empty(t, operation_setting.UpstreamPriceSyncChannels())
+			require.Equal(t, mode == "shared", shared)
+			if shared {
+				require.Equal(t, options["UserUsableGroups"], storedOption(t, "UserUsableGroups"))
+				require.Equal(t, options["GroupRatio"], storedOption(t, "GroupRatio"))
+				return
+			}
+			for _, key := range []string{"GroupRatio", "group_ratio_setting.group_ratio", "GroupGroupRatio", "group_ratio_setting.group_group_ratio", "AutoGroups", "UserUsableGroups", "group_ratio_setting.group_special_usable_group"} {
+				require.NotContains(t, storedOption(t, key), "retired", key)
+				require.Contains(t, storedOption(t, key), "other", key)
+			}
+			require.False(t, ratio_setting.ContainsGroupRatio("retired"))
+			require.NotContains(t, service.GetUserUsableGroups("vip"), "retired")
+			require.Contains(t, service.GetUserUsableGroups("vip"), "other")
+			require.False(t, setting.ContainsAutoGroup("retired"))
+		})
+	}
+}
+
+func TestPriceSyncComparisonRequiresBrowserSession(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/option/price_sync/task_compare", strings.NewReader("{}"))
+	c.Request.Header.Set("Authorization", "Bearer example-worker")
+	CompareTaskPrices(c)
+	require.Equal(t, http.StatusForbidden, recorder.Code)
+	require.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
+}
+
+func TestPriceSyncRemoveGroupRequiresWorkerLock(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/option/price_sync/remove_group", strings.NewReader("{}"))
+	RemoveMissingPriceSyncGroup(c)
+	require.Equal(t, http.StatusForbidden, recorder.Code)
+}
+
+func TestPriceSyncTaskBatchGuards(t *testing.T) {
+	setupUpstreamPriceSyncTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.TaskPlugin{}, &model.PriceSyncTaskPolicy{}, &model.SystemTask{}, &model.Task{}))
+	addr := "https://upstream.example"
+	rule := service.TaskRule{Mode: "tiered_expr", Expr: `tier("clip",u("seconds") * 0.02)`, Fields: map[string]jsplugin.UsageFieldSchema{"seconds": {Type: "number", Unit: "second"}}}
+	adapter := service.TaskAdapterFor("demo-first", rule)
+	require.NotNil(t, adapter)
+	source := strings.Replace(string(adapter.Source), "[profile.model]", `["demo-first","demo-second"]`, 1)
+	key := adapter.Key
+	require.NoError(t, model.SaveTaskPlugin(&model.TaskPlugin{Key: key, Version: adapter.Version, Enabled: true, Active: true, Source: model.LongText(source), SourceHash: fmt.Sprintf("%x", sha256.Sum256([]byte(source)))}))
+	SyncTaskPluginsOnceContext(context.Background())
+	t.Cleanup(func() {
+		model.DB.Where(&model.TaskPlugin{Key: key}).Delete(&model.TaskPlugin{})
+		SyncTaskPluginsOnceContext(context.Background())
+	})
+	setting := fmt.Sprintf(`{"task_extend_plugin_keys":[%q]}`, key)
+	ch := model.Channel{Id: 1, Name: "fixture", Type: 60, Models: "demo-first", Group: "demo", Status: 1, BaseURL: &addr, Setting: &setting}
+	require.NoError(t, model.DB.Create(&ch).Error)
+	common.OptionMap[operation_setting.UpstreamPriceSyncUpstreamsOptionKey] = `[{"id":"demo","base_url":"https://upstream.example","enabled":true,"excluded_groups":["excluded"]}]`
+	common.OptionMap[operation_setting.UpstreamPriceSyncChannelsOptionKey] = `[{"channel_id":1,"upstream_id":"demo","upstream_group":"demo","auto_apply":true}]`
+	common.OptionMap[operation_setting.UpstreamPriceSyncLockedOptionKey] = "false"
+	common.OptionMap[operation_setting.UpstreamPriceSyncEnabledOptionKey] = "true"
+	var items []taskBatchApproval
+	for _, name := range []string{"demo-first", "demo-second"} {
+		input := service.TaskPriceInput{Model: name, Group: "demo", ChannelID: 1, UpstreamID: "demo", Rules: []service.TaskRule{rule}}
+		snap, err := model.GetModelPricingSnapshot([]string{name})
+		require.NoError(t, err)
+		require.NoError(t, model.UpdateModelPricing([]model.ModelPricingChange{{ModelName: name, ExpectedVersion: snap.Entries[0].Version, Pricing: model.PricingValues{"billing_setting.billing_mode": "tiered_expr", "billing_setting.billing_expr": rule.Expr}}}))
+		snap, err = model.GetModelPricingSnapshot([]string{name})
+		require.NoError(t, err)
+		entry := snap.Entries[0]
+		r := service.CheckTaskPrice(input, entry)
+		require.Equal(t, "approval_required", r.State)
+		require.True(t, r.PriceCurrent)
+		require.True(t, currentTaskRuntime(r))
+		review := input
+		review.Rules = []service.TaskRule{{Mode: rule.Mode, Fields: rule.Fields}}
+		items = append(items, taskBatchApproval{Input: review, Version: entry.Version, PriceHash: r.PriceHash, Policy: model.PriceSyncTaskPolicy{ModelName: name, GroupName: "demo", UpstreamID: "demo", Enabled: true, Plugin: key, Version: r.PluginVersion, Digest: r.SHA256, Contract: r.Contracts[""], Protocol: r.Protocols[0], Evidence: "example-" + name}})
+		entry.Configured[billing_setting.PluginBillingExprOption] = map[string]any{key: `tier("clip", 4)`}
+		require.False(t, service.CheckTaskPrice(input, entry).PriceCurrent)
+		input.Rules = []service.TaskRule{rule, {Branch: "alternate", Mode: "tiered_expr", Expr: `tier("clip",u("other"))`}}
+		choice := service.CheckTaskPrice(input, entry)
+		require.Equal(t, "branch_ambiguous", choice.State)
+		require.NotEmpty(t, choice.SHA256)
+		require.NotEmpty(t, choice.BranchIssues["alternate"])
+		require.False(t, choice.PriceCurrent)
+		input.ChannelID = 0
+		input.Group = "excluded"
+		input.InspectOnly = true
+		require.Equal(t, "branch_ambiguous", service.CheckTaskPrice(input, entry).State)
+		input.ChannelID = 1
+		input.Group = "demo"
+		require.False(t, taskWriteAllowed(input))
+	}
+	for _, mutate := range []func(*taskBatchApproval){
+		func(i *taskBatchApproval) { i.Policy.Evidence = " " },
+		func(i *taskBatchApproval) { i.Policy.Install = true },
+		func(i *taskBatchApproval) { i.Policy.Bind = true },
+		func(i *taskBatchApproval) { i.Input.InspectOnly = true },
+		func(i *taskBatchApproval) { i.Input.ChannelID = 2 },
+		func(i *taskBatchApproval) { i.Policy.Digest = "stale" },
+		func(i *taskBatchApproval) { i.Policy.Contract = "stale" },
+		func(i *taskBatchApproval) { i.Version = "stale" },
+		func(i *taskBatchApproval) { i.PriceHash = "stale" },
+		func(i *taskBatchApproval) { *i = items[0] },
+	} {
+		bad := items[1]
+		mutate(&bad)
+		_, ok := checkTaskBatch([]taskBatchApproval{items[0], bad})
+		require.False(t, ok)
+	}
+	policies, ok := checkTaskBatch(items)
+	require.True(t, ok)
+	require.Error(t, model.CreatePriceSyncTaskPolicies([]model.PriceSyncTaskPolicy{policies[0], policies[0]}))
+	saved, err := model.GetPriceSyncTaskPolicy(policies[0].Scope)
+	require.NoError(t, err)
+	require.Empty(t, saved.Scope)
+	require.NoError(t, model.CreatePriceSyncTaskPolicies(policies))
+	for _, p := range policies {
+		saved, err = model.GetPriceSyncTaskPolicy(p.Scope)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, saved.Revision)
+		require.Zero(t, saved.VerifiedChannel)
+	}
+	_, ok = checkTaskBatch(items)
+	require.False(t, ok)
+	// Even a malformed single-model approval must not authorize taking an
+	// existing listing offline before that policy has ever published it.
+	bad := items[0].Input
+	bad.Rules = []service.TaskRule{{Mode: "tiered_expr", Expr: `tier("clip",u("size"))`}}
+	snap, err := model.GetModelPricingSnapshot([]string{bad.Model})
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Model(&model.PriceSyncTaskPolicy{}).Where("scope = ?", policies[0].Scope).Update("contract", service.CheckTaskPrice(bad, snap.Entries[0]).Contracts[""]).Error)
+	rejected := service.CheckTaskPrice(bad, snap.Entries[0])
+	require.Equal(t, "usage_mismatch", rejected.State)
+	require.False(t, rejected.Unsafe)
 }
 
 func TestUpdateOptionValidatesUpstreamPriceSyncSettings(t *testing.T) {

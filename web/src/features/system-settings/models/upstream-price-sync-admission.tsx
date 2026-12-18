@@ -32,6 +32,7 @@ import {
 import {
   priceSyncAdmissionText,
   priceSyncRatioText,
+  priceSyncReasonText,
   upstreamStateText,
   type PriceSyncAdmission,
   type PriceSyncChannelRow,
@@ -204,12 +205,37 @@ export function UpstreamPriceSyncAdmission(
                           : '-'}
                       </TableCell>
                       <TableCell>
-                        {entry
-                          ? t('{{priceable}} of {{models}} can be priced', {
-                              priceable: entry.priceable,
-                              models: entry.models,
-                            })
-                          : '-'}
+                        {entry ? (
+                          <>
+                            {entry.state === 'excluded' || entry.models === 0
+                              ? `${t('Models')} · ${entry.models}`
+                              : t('{{priceable}} of {{models}} can be priced', {
+                                  priceable: entry.priceable,
+                                  models: entry.models,
+                                })}
+                            {entry.listed !== undefined && (
+                              <p className='text-muted-foreground'>
+                                {t('{{total}} listed on channel', {
+                                  total: entry.listed,
+                                })}
+                              </p>
+                            )}
+                            {Boolean(entry.awaiting_approval) && (
+                              <p className='text-muted-foreground'>
+                                {t('Approval required')} ·{' '}
+                                {entry.awaiting_approval}
+                              </p>
+                            )}
+                            {Boolean(entry.needs_adaptation) && (
+                              <p className='text-muted-foreground'>
+                                {t('Needs adaptation')} ·{' '}
+                                {entry.needs_adaptation}
+                              </p>
+                            )}
+                          </>
+                        ) : (
+                          '-'
+                        )}
                       </TableCell>
                       <TableCell>
                         {row?.ratio?.cost ?? entry?.cost ?? '-'}
@@ -233,6 +259,37 @@ export function UpstreamPriceSyncAdmission(
                       </TableCell>
                       <TableCell>
                         {row && <PriceSyncRowChanges row={row} />}
+                        {entry &&
+                          props.report.task_pricing?.rows.some(
+                            (item) =>
+                              item.upstream_id === id &&
+                              item.group === entry.group
+                          ) && (
+                            <details className='mt-1 max-w-md whitespace-normal'>
+                              <summary className='text-primary cursor-pointer'>
+                                {t('Task pricing')}
+                              </summary>
+                              {props.report.task_pricing.rows
+                                .filter(
+                                  (item) =>
+                                    item.upstream_id === id &&
+                                    item.group === entry.group
+                                )
+                                .map((item) => (
+                                  <p
+                                    key={item.model}
+                                    className='py-1 break-words'
+                                  >
+                                    {item.model} ·{' '}
+                                    {priceSyncReasonText(t, item.state)}
+                                    {item.price_current &&
+                                      ` · ${t('Effective price matches')}`}
+                                    {item.inspect_only &&
+                                      ` · ${t('Diagnostics only')}`}
+                                  </p>
+                                ))}
+                            </details>
+                          )}
                       </TableCell>
                     </TableRow>
                   ))}

@@ -121,7 +121,7 @@ func priceSyncTokenMayCall(c *gin.Context) bool {
 	case "GET /api/option/price_sync/task_policy", "PUT /api/option/price_sync/task_policy":
 		return false
 	case "POST /api/option/price_sync/send_email", "POST /api/option/price_sync/task_check",
-		"POST /api/option/price_sync/task_prepare", "POST /api/option/price_sync/task_apply":
+		"POST /api/option/price_sync/task_prepare", "POST /api/option/price_sync/task_apply", "POST /api/option/price_sync/remove_group":
 		return true
 	case "PATCH /api/option/model_pricing", "POST /api/models/", "PUT /api/models/", "POST /api/vendors/":
 		return true

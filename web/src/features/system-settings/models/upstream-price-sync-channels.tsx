@@ -129,7 +129,7 @@ export function PriceSyncRowChanges(props: { row: PriceSyncChannelRow }) {
   }
   if (row.blocked.length > 0) {
     lines.push(
-      t('Kept out because they cannot be priced: {{models}}', {
+      t('Price sync pending for {{models}}', {
         models: row.blocked
           .map((item) => `${item.model} (${priceSyncReasonText(t, item.code)})`)
           .join(', '),
@@ -140,7 +140,7 @@ export function PriceSyncRowChanges(props: { row: PriceSyncChannelRow }) {
     return <span className='text-muted-foreground'>-</span>
   }
   return (
-    <ul className='flex flex-col gap-1'>
+    <ul className='flex max-w-md min-w-48 flex-col gap-1 whitespace-normal'>
       {lines.map((line) => (
         <li key={line} className='break-words'>
           {line}

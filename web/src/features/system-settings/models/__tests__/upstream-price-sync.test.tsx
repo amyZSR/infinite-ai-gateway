@@ -598,6 +598,102 @@ describe('Upstream price sync report', () => {
     expect(request).not.toHaveBeenCalled()
   })
 
+  it('limits selection to compatible routes and requires evidence for every model', async () => {
+    if (!REPORT) throw new Error('Missing fixture')
+    const rows = ['first', 'second', 'other', 'excluded'].map(
+      (model, index) => ({
+        upstream_id: 'main',
+        model,
+        group: index > 1 ? model : 'demo',
+        channel_id: [3, 3, 4, 0][index],
+        state: 'approval_required',
+        plugin: 'example',
+        plugin_version: '1.0.0',
+        protocols: ['openai_video'],
+        sha256: 'b'.repeat(64),
+        contracts: { '': 'c'.repeat(64) },
+        price_current: true,
+        inspect_only: index === 3,
+        listed: index === 0,
+        review: {
+          input: { channel_id: [3, 3, 4, 0][index], rules: [{ branch: '' }] },
+          price_hash: 'd'.repeat(64),
+          version: 'v1',
+        },
+      })
+    )
+    const request = vi.spyOn(api, 'put')
+    const user = renderPriceSync(SYNCED, {
+      ...REPORT,
+      task_pricing: { checked_at: 1765000300, total: 4, rows },
+    })
+    await user.click(screen.getByRole('button', { name: /^Edit$/ }))
+    await user.click(screen.getByRole('button', { name: 'Task pricing' }))
+    await user.click(
+      await screen.findByRole('checkbox', { name: 'Select first' })
+    )
+    expect(
+      screen.queryByRole('checkbox', { name: 'Select excluded' })
+    ).not.toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: 'Review' })).toHaveLength(3)
+    expect(
+      screen.getByRole('checkbox', { name: 'Select other' })
+    ).toHaveAttribute('aria-disabled', 'true')
+    expect(
+      screen.getByRole('button', { name: /Review selected changes/ })
+    ).toBeDisabled()
+    await user.click(screen.getByRole('checkbox', { name: 'Select second' }))
+    await user.click(
+      screen.getByRole('button', { name: /Review selected changes/ })
+    )
+    const submit = await screen.findByRole('button', { name: 'Continue' })
+    await user.type(
+      screen.getByRole('textbox', { name: 'Settlement test reference first' }),
+      'test-first'
+    )
+    expect(submit).toBeDisabled()
+    await user.type(
+      screen.getByRole('textbox', { name: 'Settlement test reference second' }),
+      'test-second'
+    )
+    expect(submit).toBeEnabled()
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it('distinguishes current prices from channel listings and review status', () => {
+    if (!REPORT) throw new Error('Missing fixture')
+    renderPriceSync(SYNCED, {
+      ...REPORT,
+      admission: [
+        {
+          ...REPORT.admission[0],
+          group: 'media',
+          state: 'synced',
+          reason: null,
+          models: 4,
+          priceable: 3,
+          listed: 1,
+          awaiting_approval: 3,
+          needs_adaptation: 1,
+        },
+        { ...REPORT.admission[0], group: 'future', models: 0, reason: 'empty' },
+        {
+          ...REPORT.admission[0],
+          group: 'archived',
+          state: 'excluded',
+          reason: null,
+          models: 7,
+        },
+      ],
+    })
+    expect(screen.getByText('3 of 4 can be priced')).toBeInTheDocument()
+    expect(screen.getByText('1 listed on channel')).toBeInTheDocument()
+    expect(screen.getByText('Approval required · 3')).toBeInTheDocument()
+    expect(screen.getByText('Needs adaptation · 1')).toBeInTheDocument()
+    expect(screen.getByText('Waiting for upstream models')).toBeInTheDocument()
+    expect(screen.queryByText('0 of 7 can be priced')).not.toBeInTheDocument()
+  })
+
   it('shows an alert in words', () => {
     renderPriceSync()
 

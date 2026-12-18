@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { render, screen, within } from '@testing-library/react'
+import { render, renderHook, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 
@@ -25,8 +25,14 @@ import {
   PricingToolbar,
   type PricingToolbarProps,
 } from '../components/pricing-toolbar'
-import { filterByQuotaType } from '../lib/filters'
+import { useFilters } from '../hooks/use-filters'
+import { filterByQuotaType, groupsWithModels } from '../lib/filters'
 import type { PricingModel } from '../types'
+
+vi.mock('@tanstack/react-router', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tanstack/react-router')>()),
+  useSearch: () => ({ group: 'retired' }),
+}))
 
 function toolbarProps(): PricingToolbarProps {
   return {
@@ -62,6 +68,29 @@ function toolbarProps(): PricingToolbarProps {
 }
 
 describe('pricing controls', () => {
+  it('falls back to all models when the selected group disappears', () => {
+    const { result, rerender } = renderHook(
+      (available: string[]) => useFilters([], undefined, available),
+      { initialProps: ['live', 'retired'] }
+    )
+    expect(result.current.groupFilter).toBe('retired')
+    rerender(['live'])
+    expect(result.current.groupFilter).toBe('all')
+    expect(result.current.activeFilterCount).toBe(0)
+  })
+
+  it('keeps only usable groups that have models, preserving the configured order', () => {
+    expect(
+      groupsWithModels(
+        [
+          { enable_groups: ['demo', 'private'] },
+          { enable_groups: ['other', 'demo'] },
+        ],
+        ['retired', 'other', 'demo']
+      )
+    ).toEqual(['other', 'demo'])
+    expect(groupsWithModels([], ['retired'])).toEqual([])
+  })
   it.each<{
     name: string
     pricing: Partial<PricingModel>

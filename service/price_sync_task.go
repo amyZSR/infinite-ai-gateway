@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 
@@ -30,13 +31,14 @@ type TaskRule struct {
 }
 
 type TaskPriceInput struct {
-	UpstreamID string     `json:"upstream_id"`
-	Group      string     `json:"group"`
-	ChannelID  int        `json:"channel_id"`
-	Model      string     `json:"model"`
-	Rules      []TaskRule `json:"rules"`
-	Endpoints  []string   `json:"endpoints"`
-	Ordinary   bool       `json:"ordinary"`
+	UpstreamID  string     `json:"upstream_id"`
+	Group       string     `json:"group"`
+	ChannelID   int        `json:"channel_id"`
+	Model       string     `json:"model"`
+	Rules       []TaskRule `json:"rules"`
+	Endpoints   []string   `json:"endpoints"`
+	Ordinary    bool       `json:"ordinary"`
+	InspectOnly bool       `json:"inspect_only,omitempty"`
 }
 
 type TaskPriceResult struct {
@@ -44,6 +46,9 @@ type TaskPriceResult struct {
 	Adapter       *TaskAdapter              `json:"adapter,omitempty"`
 	State         string                    `json:"state"`
 	Managed       bool                      `json:"managed"`
+	PriceCurrent  bool                      `json:"price_current,omitempty"`
+	BillingKinds  []string                  `json:"billing_kinds,omitempty"`
+	BranchIssues  map[string][]string       `json:"branch_issues,omitempty"`
 	Unsafe        bool                      `json:"unsafe,omitempty"`
 	Plugin        string                    `json:"plugin,omitempty"`
 	PluginVersion string                    `json:"plugin_version,omitempty"`
@@ -75,6 +80,27 @@ func TaskSource(id string) (operation_setting.UpstreamPriceSyncUpstream, bool) {
 		}
 	}
 	return operation_setting.UpstreamPriceSyncUpstream{}, false
+}
+
+// A flat task tier needs no usage facts. Only accept a literal positive amount,
+// and retain that amount in the approval contract.
+func literalTaskTier(node ast.Node) bool {
+	call, ok := node.(*ast.CallNode)
+	if !ok || len(call.Arguments) != 2 {
+		return false
+	}
+	id, ok := call.Callee.(*ast.IdentifierNode)
+	label, literal := call.Arguments[0].(*ast.StringNode)
+	if !ok || id.Value != "tier" || !literal || strings.TrimSpace(label.Value) == "" {
+		return false
+	}
+	switch n := call.Arguments[1].(type) {
+	case *ast.IntegerNode:
+		return n.Value > 0
+	case *ast.FloatNode:
+		return n.Value > 0 && !math.IsInf(n.Value, 0)
+	}
+	return false
 }
 
 // The contract freezes units, branches and the expression tree. A coefficient
@@ -112,7 +138,8 @@ func taskContract(rule TaskRule, input TaskPriceInput) string {
 	if dynamic {
 		return ""
 	}
-	if _, err := billingexpr.CompileFromCache(rule.Expr); err != nil || len(billingexpr.UsedUsageKeys(rule.Expr)) == 0 || billingexpr.UsesChatQuantities(rule.Expr) {
+	if _, err := billingexpr.CompileFromCache(rule.Expr); err != nil || billingexpr.UsesChatQuantities(rule.Expr) ||
+		(len(billingexpr.UsedUsageKeys(rule.Expr)) == 0 && !literalTaskTier(tree.Node)) {
 		return ""
 	}
 	// Sort the field names explicitly. Map iteration and display labels must
@@ -261,6 +288,27 @@ func TaskChannelMatches(input TaskPriceInput, up operation_setting.UpstreamPrice
 	return false
 }
 
+func taskRuleValid(rule TaskRule, schema map[string]jsplugin.UsageFieldSchema, relays bool) bool {
+	return billing_setting.TaskExprCompatible(rule.Expr, schema) &&
+		billing_setting.TaskPriceExpr(rule.Expr, true, relays) &&
+		billing_setting.SmokeTestTaskExpr(rule.Expr, schema) == nil
+}
+
+// Compare both the persisted snapshot and the live resolver. A plugin price
+// takes precedence over the model price even when the latter looks identical.
+func taskPriceCurrent(entry model.ModelPricingEntry, plugin, name, expr string, relays bool) bool {
+	live, override, valid := billing_setting.ResolveTaskBillingExpr(plugin, name, "")
+	if !valid || live != expr || !billing_setting.TaskPriceExpr(live, override, relays) {
+		return false
+	}
+	overrides, _ := entry.Configured[billing_setting.PluginBillingExprOption].(map[string]any)
+	if price, exists := overrides[plugin]; exists {
+		return override && price == expr
+	}
+	return !override && entry.Effective["billing_setting.billing_mode"] == "tiered_expr" &&
+		entry.Effective["billing_setting.billing_expr"] == expr
+}
+
 func CheckTaskPrice(input TaskPriceInput, entry model.ModelPricingEntry) (r TaskPriceResult) {
 	r.Input = input
 	r.State = "unknown"
@@ -294,7 +342,7 @@ func CheckTaskPrice(input TaskPriceInput, entry model.ModelPricingEntry) (r Task
 			r.State = "protocol_mismatch"
 			return
 		}
-	} else if !up.AutoCreate || slices.Contains(up.ExcludedGroups, input.Group) || input.Group == "auto" {
+	} else if !input.InspectOnly && (!up.AutoCreate || slices.Contains(up.ExcludedGroups, input.Group) || input.Group == "auto") {
 		return
 	}
 	if input.ChannelID == 0 {
@@ -329,6 +377,7 @@ func CheckTaskPrice(input TaskPriceInput, entry model.ModelPricingEntry) (r Task
 			r.Adapter = TaskAdapterFor(input.Model, rule)
 		}
 	}
+	r.BillingKinds = taskBillingKinds(input.Rules, r.Contracts)
 	generation := jsplugin.DefaultRegistry.Generation()
 	candidates := generation.PluginsByModel(input.Model)
 	r.Plugin = policy.Plugin
@@ -372,7 +421,29 @@ func CheckTaskPrice(input TaskPriceInput, entry model.ModelPricingEntry) (r Task
 	}
 	branch := policy.Branch
 	if !r.Managed && len(input.Rules) > 1 {
+		// Never pick a branch by order, by price, or by the number of matches.
 		r.State = "branch_ambiguous"
+		plugin := candidates[0]
+		if !plugin.Meta.HasTaskPart() || !plugin.Meta.SupportsUpstream(jsplugin.UpstreamKindNewAPI) {
+			r.State = "protocol_mismatch"
+			return
+		}
+		r.SHA256, err = TaskPluginDigest(plugin)
+		if err != nil {
+			r.State = "unknown"
+			return
+		}
+		r.PluginVersion = plugin.Meta.Version
+		r.Protocols = TaskProtocols(plugin.Meta, input.Model)
+		r.BranchIssues = map[string][]string{}
+		schema, _ := plugin.Meta.UsageForModel(input.Model)
+		for _, rule := range input.Rules {
+			if issues := TaskFieldIssues(rule, schema); len(issues) > 0 {
+				r.BranchIssues[rule.Branch] = issues
+			} else if r.Contracts[rule.Branch] == "" || !taskRuleValid(rule, schema, plugin.Meta.RelaysModel(input.Model)) {
+				r.BranchIssues[rule.Branch] = []string{"invalid_rule"}
+			}
+		}
 		return
 	}
 	if !r.Managed && len(input.Rules) == 1 {
@@ -446,10 +517,12 @@ func CheckTaskPrice(input TaskPriceInput, entry model.ModelPricingEntry) (r Task
 	r.Issues = TaskFieldIssues(r.Rule, schema)
 	if len(r.Issues) > 0 {
 		r.State = "usage_mismatch"
-		r.Unsafe = r.Managed
+		// A candidate or a manually unbound plugin does not own the live listing.
+		r.Unsafe = r.Managed && policy.VerifiedChannel > 0 &&
+			policy.VerifiedChannel == input.ChannelID && channelSetting.BindsTaskPlugin(r.Plugin)
 		return
 	}
-	if !billing_setting.TaskExprCompatible(r.Rule.Expr, schema) || !billing_setting.TaskPriceExpr(r.Rule.Expr, true, plugin.Meta.RelaysModel(input.Model)) || billing_setting.SmokeTestTaskExpr(r.Rule.Expr, schema) != nil {
+	if !taskRuleValid(r.Rule, schema, plugin.Meta.RelaysModel(input.Model)) {
 		r.State = "invalid_rule"
 		return
 	}
@@ -457,6 +530,9 @@ func CheckTaskPrice(input TaskPriceInput, entry model.ModelPricingEntry) (r Task
 		r.State = "approval_required"
 		if r.Channel != nil && !channelSetting.BindsTaskPlugin(r.Plugin) {
 			r.State = "binding_required"
+		} else if r.Channel != nil && len(r.Protocols) == 1 && !input.InspectOnly &&
+			TaskSubmitRouteReady(generation, r.Plugin, input.Model, r.Protocols[0]) {
+			r.PriceCurrent = taskPriceCurrent(entry, r.Plugin, input.Model, r.Rule.Expr, plugin.Meta.RelaysModel(input.Model))
 		}
 		return
 	}

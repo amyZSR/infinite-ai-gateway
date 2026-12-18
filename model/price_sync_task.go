@@ -54,6 +54,22 @@ func GetPriceSyncTaskPolicy(scope string) (PriceSyncTaskPolicy, error) {
 	return p, err
 }
 
+// Insert only. A concurrent approval of any one scope rolls back the batch.
+func CreatePriceSyncTaskPolicies(policies []PriceSyncTaskPolicy) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		for _, p := range policies {
+			if p.Scope == "" || p.Revision != 0 || p.Install || p.Bind || !p.Enabled {
+				return ErrModelPricingConflict
+			}
+			p.Revision = 1
+			if err := tx.Create(&p).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func SavePriceSyncTaskPolicy(p PriceSyncTaskPolicy) error {
 	if p.Revision == 0 {
 		p.Revision = 1

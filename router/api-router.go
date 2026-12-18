@@ -232,10 +232,12 @@ func SetApiRouter(router *gin.Engine) {
 			optionRoute.GET("/waffo-pancake/catalog", controller.ListWaffoPancakeCatalog)
 			// Credentials of the deploy kit's price sync service (brand).
 			optionRoute.GET("/price_sync/task_policy", controller.ListTaskPricePolicies)
+			optionRoute.POST("/price_sync/task_compare", middleware.CriticalRateLimit(), controller.CompareTaskPrices)
 			optionRoute.PUT("/price_sync/task_policy", middleware.CriticalRateLimit(), controller.ApproveTaskPricePolicy)
 			optionRoute.POST("/price_sync/task_check", controller.CheckTaskPrices)
 			optionRoute.POST("/price_sync/task_prepare", controller.PrepareTaskPlugin)
 			optionRoute.POST("/price_sync/task_apply", controller.ApplyTaskPrice)
+			optionRoute.POST("/price_sync/remove_group", controller.RemoveMissingPriceSyncGroup)
 			optionRoute.GET("/price_sync/credentials", controller.GetUpstreamPriceSyncCredentials)
 			optionRoute.PUT("/price_sync/credentials", middleware.CriticalRateLimit(), controller.UpdateUpstreamPriceSyncCredentials)
 			optionRoute.PUT("/price_sync/upstreams", middleware.CriticalRateLimit(), controller.UpdateUpstreamPriceSyncUpstreams)

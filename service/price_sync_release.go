@@ -43,6 +43,10 @@ func priceSyncReleaseURL(index string, item taskRelease, p model.PriceSyncTaskPo
 }
 
 func readTaskRelease(ctx context.Context, address string, maxBytes int64) ([]byte, error) {
+	return readPriceSyncURL(ctx, address, maxBytes, nil)
+}
+
+func readPriceSyncURL(ctx context.Context, address string, maxBytes int64, headers http.Header) ([]byte, error) {
 	target, err := url.Parse(address)
 	if err != nil || target.Scheme != "https" || target.Port() != "" || target.User != nil {
 		return nil, invalidRelease
@@ -65,6 +69,9 @@ func readTaskRelease(ctx context.Context, address string, maxBytes int64) ([]byt
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return nil, err
+	}
+	if headers != nil {
+		req.Header = headers.Clone()
 	}
 	response, err := client.Do(req)
 	if err != nil {

@@ -35,6 +35,7 @@ import {
 import { EXCLUDED_GROUPS, VIEW_MODES } from './constants'
 import { useFilters } from './hooks/use-filters'
 import { usePricingData } from './hooks/use-pricing-data'
+import { groupsWithModels } from './lib/filters'
 
 export function Pricing() {
   const { t } = useTranslation()
@@ -54,6 +55,17 @@ export function Pricing() {
     priceRate,
     usdExchangeRate,
   } = usePricingData()
+
+  const availableGroups = useMemo(
+    () =>
+      groupsWithModels(
+        models,
+        Object.keys(usableGroup || {}).filter(
+          (g) => !EXCLUDED_GROUPS.includes(g)
+        )
+      ),
+    [models, usableGroup]
+  )
 
   const {
     searchInput,
@@ -82,7 +94,7 @@ export function Pricing() {
     availableTags,
     clearFilters,
     clearSearch,
-  } = useFilters(models || [], modelOrder)
+  } = useFilters(models || [], modelOrder, availableGroups)
 
   const handleModelClick = useCallback((modelName: string) => {
     setSelectedModelName(modelName)
@@ -96,14 +108,6 @@ export function Pricing() {
           ) || null
         : null,
     [models, selectedModelName]
-  )
-
-  const availableGroups = useMemo(
-    () =>
-      Object.keys(usableGroup || {}).filter(
-        (g) => !EXCLUDED_GROUPS.includes(g)
-      ),
-    [usableGroup]
   )
 
   const handleClearAll = useCallback(() => {

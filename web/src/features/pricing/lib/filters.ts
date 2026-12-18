@@ -76,6 +76,15 @@ export function filterByVendor(
 /**
  * Filter models by group
  */
+export function groupsWithModels(
+  models: Pick<PricingModel, 'enable_groups'>[],
+  usable: string[]
+) {
+  // Use the whole catalog, so other search filters never hide a valid group.
+  const served = new Set(models.flatMap((model) => model.enable_groups ?? []))
+  return usable.filter((name) => served.has(name))
+}
+
 export function filterByGroup(
   models: PricingModel[],
   group: string

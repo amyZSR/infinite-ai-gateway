@@ -27,6 +27,7 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 import type {
   PriceSyncCredentials,
   TaskPolicy,
+  TaskPriceRow,
   PriceSyncCredentialsUpdate,
   packPriceSyncChannels,
   packPriceSyncUpstreams,
@@ -74,8 +75,37 @@ export async function getTaskPolicies() {
   return requireServerSuccess(res.data).data ?? []
 }
 
-export async function saveTaskPolicy(policy: TaskPolicy, proofToken: string) {
-  return authResult<{ revision: number }>(
+type TaskPriceComparison = {
+  upstream: { branch: string; expr: string }[]
+  upstream_ratio: number
+  local_ratio?: number
+  plugin?: string
+  local_expr?: string
+  override: boolean
+  state: string
+}
+
+export async function compareTaskPrices(
+  key: Pick<TaskPriceRow, 'upstream_id' | 'channel_id' | 'group' | 'model'>,
+  signal: AbortSignal
+) {
+  const res = await api.post<{
+    success: boolean
+    message?: string
+    data?: TaskPriceComparison
+  }>('/api/option/price_sync/task_compare', key, { signal })
+  return requireServerSuccess(res.data).data
+}
+
+export async function saveTaskPolicy(
+  policy:
+    | TaskPolicy
+    | {
+        items: (NonNullable<TaskPriceRow['review']> & { policy: TaskPolicy })[]
+      },
+  proofToken: string
+) {
+  return authResult<{ revision?: number; approved?: number }>(
     api.put('/api/option/price_sync/task_policy', policy, {
       ...authRequestOptions,
       headers: { 'X-Security-Proof': proofToken },

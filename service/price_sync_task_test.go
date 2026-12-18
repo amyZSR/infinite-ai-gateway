@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,6 +43,84 @@ func TestPriceSyncTaskRules(t *testing.T) {
 	require.Empty(t, taskContract(rule, input))
 	rule.Expr = `u("mode")=="pro" ? u("seconds") : u("units")`
 	require.Len(t, TaskFieldIssues(rule, rule.Fields), 2)
+}
+
+func TestPriceSyncGroupConfirmationUsesBoundAccount(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PRICE_SYNC_CREDENTIALS_DIR", dir)
+	t.Setenv("PRICE_SYNC_CREDENTIALS_UID", "")
+	up := operation_setting.UpstreamPriceSyncUpstream{ID: "demo", BaseURL: "https://upstream.example", Enabled: true}
+	creds := PriceSyncCredentials{Token: "example-worker"}
+	var paths []string
+	failAccount := false
+	read := func(ctx context.Context, url string, limit int64, headers http.Header) ([]byte, error) {
+		paths = append(paths, url)
+		require.Equal(t, "Bearer example-token", headers.Get("Authorization"))
+		require.Equal(t, "42", headers.Get("New-Api-User"))
+		if url == up.BaseURL+"/api/pricing" {
+			return []byte(`{"success":true,"data":[],"group_ratio":{}}`), nil
+		}
+		if failAccount {
+			return nil, context.DeadlineExceeded
+		}
+		return []byte(`{"success":true,"data":{"auto":{"ratio":"auto"}}}`), nil
+	}
+	check := func() bool { return confirmMissingPriceSyncGroup(t.Context(), up, "retired", true, read) }
+	require.False(t, check())
+	require.NoError(t, writePriceSyncCredentials(dir, creds))
+	require.False(t, check())
+	creds.UpstreamTokens = map[string]PriceSyncUpstreamCredential{"demo": {BaseURL: "https://other.example", Token: "example-token"}}
+	require.NoError(t, writePriceSyncCredentials(dir, creds))
+	require.False(t, check())
+	require.Empty(t, paths)
+	up.UserID = 42
+	creds.UpstreamTokens["demo"] = PriceSyncUpstreamCredential{BaseURL: up.BaseURL, Token: "example-token"}
+	require.NoError(t, writePriceSyncCredentials(dir, creds))
+	require.True(t, check())
+	expected := []string{up.BaseURL + "/api/pricing", up.BaseURL + "/api/user/self/groups"}
+	require.Equal(t, expected, paths)
+	paths, failAccount = nil, true
+	require.False(t, check())
+	require.Equal(t, expected, paths)
+}
+
+func TestPriceSyncGroupAbsenceRequiresCompleteCatalog(t *testing.T) {
+	catalog := []byte(`{"success":true,"data":[],"group_ratio":{"live":1}}`)
+	groups := []byte(`{"success":true,"data":{"live":{"ratio":1}}}`)
+	require.True(t, priceSyncGroupAbsent("gone", catalog, groups))
+	require.True(t, priceSyncGroupAbsent("gone", catalog, []byte(`{"success":true,"data":{"auto":{"ratio":"auto"},"live":{"ratio":1}}}`)))
+	require.True(t, priceSyncGroupAbsent("gone", []byte(`{"success":true,"data":[],"group_ratio":{}}`), []byte(`{"success":true,"data":{}}`)))
+	require.False(t, priceSyncGroupAbsent("gone", catalog, []byte(`{"success":true,"data":{"live":{"ratio":"auto"}}}`)))
+	require.False(t, priceSyncGroupAbsent("gone", []byte(`{"success":true,"data":[],"group_ratio":{},"usable_group":{"gone":"still present"}}`), groups))
+	require.False(t, priceSyncGroupAbsent("gone", []byte(`{"success":true,"data":[],"group_ratio":{},"usable_group":null}`), groups))
+	require.False(t, priceSyncGroupAbsent("live", catalog, nil))
+	require.False(t, priceSyncGroupAbsent("gone", catalog, []byte(`{"success":true,"data":{"gone":{"ratio":1}}}`)))
+	for _, bad := range []string{`{}`, `{"success":false,"data":[],"group_ratio":{}}`, `{"success":true,"data":null,"group_ratio":{}}`, `{"success":true,"data":[]}`, `{"success":true,"data":[],"group_ratio":{"broken":null}}`, `{"success":true,"data":[{"model_name":"test","enable_groups":["gone"]}],"group_ratio":{"live":1}}`} {
+		require.False(t, priceSyncGroupAbsent("gone", []byte(bad), groups), bad)
+	}
+	for _, bad := range []string{`null`, `{"success":false,"data":{}}`, `{"success":true,"data":{"other":{}}}`, `{"success":true}`} {
+		require.False(t, priceSyncGroupAbsent("gone", catalog, []byte(bad)), bad)
+	}
+}
+
+func TestPriceSyncLiteralTaskTier(t *testing.T) {
+	input := TaskPriceInput{Model: "example-flat"}
+	rule := TaskRule{Mode: "tiered_expr", Expr: `tier("per clip",2.0)`, Fields: map[string]jsplugin.UsageFieldSchema{"seconds": {Type: "number", Unit: "second"}}}
+	first := taskContract(rule, input)
+	require.NotEmpty(t, first)
+	require.True(t, taskRuleValid(rule, nil, false))
+	require.Equal(t, []string{"per_call"}, taskBillingKinds([]TaskRule{rule}, map[string]string{"": first}))
+	usage := TaskRule{Branch: "by-time", Mode: "tiered_expr", Expr: `tier("clip",u("seconds") * 0.2)`, Fields: rule.Fields}
+	require.Equal(t, []string{"multiple", "per_call", "usage"}, taskBillingKinds([]TaskRule{rule, usage}, map[string]string{"": first, usage.Branch: taskContract(usage, input)}))
+	require.Equal(t, []string{"unknown"}, taskBillingKinds([]TaskRule{rule}, nil))
+	require.Nil(t, TaskAdapterFor(input.Model, rule))
+	rule.Expr = `tier("per clip",3)`
+	require.NotEmpty(t, taskContract(rule, input))
+	require.NotEqual(t, first, taskContract(rule, input))
+	for _, expr := range []string{`tier("x",0)`, `tier("x",-1)`, `tier("",1)`, `tier("x",1+2)`, `tier("x",p)`, `tier("x",1e999)`, "2", "true ? 2 : 1"} {
+		rule.Expr = expr
+		require.Empty(t, taskContract(rule, input), expr)
+	}
 }
 
 func TestPriceSyncNativeSubmission(t *testing.T) {
@@ -119,6 +198,7 @@ func TestPriceSyncFrozenUsageBilling(t *testing.T) {
 	}{
 		{"seconds", 8, 5, `tier("video",u("seconds") * 0.02)`, 104000, 65000},
 		{"image_count", 3, 2, `tier("image",u("image_count") * 0.1)`, 195000, 130000},
+		{"seconds", 8, 5, `tier("per clip",2.0)`, 1300000, 1300000},
 	} {
 		snapshot := &billingexpr.BillingSnapshot{ExprString: sample.expr, ExprHash: billingexpr.ExprHashString(sample.expr), TaskUsageBilling: true, QuotaPerUnit: 500000, GroupRatio: 1.3, UsageFacts: map[string]any{sample.key: sample.estimate}}
 		reserve, _, err := EvaluateTaskCompletionUsage(snapshot, nil)

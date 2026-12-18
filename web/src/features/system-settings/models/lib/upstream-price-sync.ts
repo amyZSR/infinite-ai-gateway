@@ -652,6 +652,9 @@ export type PriceSyncAdmission = {
   downstream_group: string
   models: number
   priceable: number
+  listed?: number
+  awaiting_approval?: number
+  needs_adaptation?: number
   cost: number
   target: number
   state:
@@ -717,12 +720,22 @@ export type TaskPricePlugin = {
   protocol: string
 }
 export type TaskPriceRow = Partial<TaskPricePlugin> & {
+  billing_kinds?: string[]
   upstream_id: string
   group: string
   channel_id: number
   model: string
   state: string
   managed?: boolean
+  price_current?: boolean
+  listed?: boolean
+  inspect_only?: boolean
+  branch_issues?: Record<string, string[]>
+  review?: {
+    price_hash: string
+    input: { channel_id: number; rules: { branch: string }[] }
+    version: string
+  }
   branch?: string
   contracts?: Record<string, string>
   usage?: Record<string, string>
@@ -932,11 +945,18 @@ export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
       )
     case 'groups_not_admitted':
       return t(
-        'No channel is created for these groups of upstream {{upstream}}: {{groups}}. They have no models, no model that can be priced here, or a name this site cannot use. If they are not for sale, exclude them',
+        'Upstream {{upstream}} has groups without channels. Check pricing and group names for {{groups}}',
         params
       )
     case 'removal_needs_confirmation':
       return t('Removals wait for your confirmation')
+    case 'upstream_group_unconfirmed':
+      return t(
+        'Could not confirm that the upstream group is gone. Kept {{target}}.',
+        {
+          target: `#${params.channel} / ${params.group}`,
+        }
+      )
     case 'upstream_group_missing':
       return t(
         'The upstream no longer has group {{group}}; channel {{channel}} was left as it is',
@@ -1067,7 +1087,7 @@ export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
       ].join(' · ')
     case 'model_blocked':
       return t(
-        '{{model}} cannot be priced here ({{message}}) and was taken out of synced channels',
+        'Price update rejected for {{model}} ({{message}}). Check the channel history for listing changes.',
         params
       )
     case 'safety_removal':
@@ -1076,6 +1096,24 @@ export function priceSyncAlertText(t: TFunction, alert: PriceSyncAlert) {
         params
       )
     case 'write_failed':
+      if (params.message === 'UPSTREAM_GROUP_REMOVAL_UNCONFIRMED') {
+        return t(
+          'Could not confirm that the upstream group is gone. Kept {{target}}.',
+          params
+        )
+      }
+      if (params.message === 'PRICE_SYNC_CHANNEL_HAS_PENDING_TASKS') {
+        return t(
+          '{{target}} has unfinished tasks. Cleanup will retry on the next sync.',
+          params
+        )
+      }
+      if (params.message === 'PRICE_SYNC_GROUP_REMOVAL_FAILED') {
+        return t(
+          'Failed to remove {{target}}. Check the channel binding and group settings.',
+          params
+        )
+      }
       return t('Changing {{target}} failed: {{message}}', params)
     case 'api_refused':
       return t('The console refused the service token: {{message}}', params)
@@ -1112,6 +1150,8 @@ export function priceSyncIssueText(t: TFunction, issue: string) {
       return t('Upstream unreachable')
     case 'upstream_token':
       return t('Upstream token not working')
+    case 'upstream_group_unconfirmed':
+      return t('Upstream group status unconfirmed')
     case 'upstream_group_missing':
       return t('Upstream group gone')
     case 'no_overlap':
@@ -1221,7 +1261,7 @@ export function priceSyncAdmissionText(
         case 'ratio_over_limit':
           return t('Ratio over limit, never listed')
         case 'empty':
-          return t('Not resold: no models')
+          return t('Waiting for upstream models')
         case 'unpriceable':
           return t('Not resold: no model can be priced here')
         case 'group_taken':
@@ -1275,6 +1315,16 @@ export function priceSyncHistoryText(
         ...params,
         reason: priceSyncReasonText(t, String(params.reason ?? '')),
       })
+    case 'channel_group_removed':
+      return t(
+        'Upstream group {{upstream_group}} disappeared. Removed channel {{channel}} and group {{group}}.',
+        params
+      )
+    case 'channel_removed_shared_group':
+      return t(
+        'Removed channel {{channel}}. Other channels still use group {{group}}.',
+        params
+      )
     case 'channel_disabled':
       return t('Disabled channel {{channel}} ({{reason}})', {
         ...params,

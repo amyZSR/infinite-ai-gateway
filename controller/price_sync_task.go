@@ -38,29 +38,141 @@ func ListTaskPricePolicies(c *gin.Context) {
 	common.ApiSuccess(c, policies)
 }
 
+// CompareTaskPrices is a root console read. It neither accepts a URL or a
+// plugin override nor writes formulas to the persistent worker report.
+func CompareTaskPrices(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	if _, ok := requireBrowserSession(c); !ok {
+		return
+	}
+	var key service.TaskComparisonKey
+	if common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 4096), &key) != nil || !key.Valid() {
+		taskFailure(c, http.StatusBadRequest, "INVALID_TASK_COMPARISON")
+		return
+	}
+	result, ok := service.CompareTaskPrices(c.Request.Context(), key)
+	if !ok {
+		taskFailure(c, http.StatusConflict, "TASK_COMPARISON_UNAVAILABLE")
+		return
+	}
+	common.ApiSuccess(c, result)
+}
+
 func validTaskHash(s string) bool {
 	_, err := hex.DecodeString(s)
 	return len(s) == 64 && err == nil
+}
+
+type taskBatchApproval struct {
+	Input     service.TaskPriceInput    `json:"input"`
+	Version   string                    `json:"version"`
+	PriceHash string                    `json:"price_hash"`
+	Policy    model.PriceSyncTaskPolicy `json:"policy"`
+}
+
+func validTaskIdentity(p model.PriceSyncTaskPolicy) bool {
+	return p.ModelName != "" && len(p.ModelName) <= 191 && p.GroupName != "" && len(p.GroupName) <= 191 &&
+		!strings.ContainsAny(p.ModelName, ",\r\n") && !strings.Contains(p.ModelName, "::") &&
+		p.ModelName == strings.TrimSpace(p.ModelName) && p.Revision >= 0
+}
+
+// A batch can only take over existing, independently checked routes. It cannot
+// install a plugin, change bindings, select a variant, or replace a policy.
+func checkTaskBatch(items []taskBatchApproval) ([]model.PriceSyncTaskPolicy, bool) {
+	if len(items) < 2 || len(items) > 20 {
+		return nil, false
+	}
+	first := items[0]
+	up, ok := service.TaskSource(first.Input.UpstreamID)
+	if !ok || slices.Contains(up.ExcludedGroups, first.Input.Group) || first.Input.Group == "auto" {
+		return nil, false
+	}
+	seen := map[string]bool{}
+	names := make([]string, 0, len(items))
+	for _, item := range items {
+		input, p := item.Input, item.Policy
+		if !validTaskIdentity(p) || input.InspectOnly || input.ChannelID <= 0 || len(input.Rules) != 1 ||
+			input.ChannelID != first.Input.ChannelID || input.UpstreamID != up.ID || input.Group != first.Input.Group ||
+			input.UpstreamID != p.UpstreamID || input.Group != p.GroupName || input.Model != p.ModelName || seen[input.Model] ||
+			!p.Enabled || p.Install || p.Bind || p.Revision != 0 || p.BoundChannel != 0 || strings.TrimSpace(p.Evidence) == "" || len(p.Evidence) > 128 ||
+			p.Plugin != first.Policy.Plugin || p.Digest != first.Policy.Digest || p.Protocol != first.Policy.Protocol || p.Version != first.Policy.Version {
+			return nil, false
+		}
+		seen[input.Model] = true
+		names = append(names, input.Model)
+	}
+	snapshot, err := model.GetModelPricingSnapshot(names)
+	if err != nil {
+		return nil, false
+	}
+	entries := map[string]model.ModelPricingEntry{}
+	for _, entry := range snapshot.Entries {
+		entries[entry.ModelName] = entry
+	}
+	policies := make([]model.PriceSyncTaskPolicy, 0, len(items))
+	for _, item := range items {
+		p := item.Policy
+		entry, found := entries[p.ModelName]
+		if !found || item.Version != entry.Version {
+			return nil, false
+		}
+		expr, _, valid := billing_setting.ResolveTaskBillingExpr(p.Plugin, p.ModelName, "")
+		if !valid || expr == "" || service.TaskDigest(expr) != item.PriceHash || item.Input.Rules[0].Expr != "" {
+			return nil, false
+		}
+		rule := item.Input.Rules[0]
+		rule.Expr = expr
+		item.Input.Rules = []service.TaskRule{rule}
+		r := service.CheckTaskPrice(item.Input, entry)
+		if r.Managed || r.State != "approval_required" || !r.PriceCurrent || r.Plugin != p.Plugin || r.SHA256 != p.Digest ||
+			r.PluginVersion != p.Version || r.Branch != p.Branch || r.Contracts[p.Branch] != p.Contract ||
+			!currentTaskRuntime(r) || r.Protocols[0] != p.Protocol {
+			return nil, false
+		}
+		p.Scope = service.TaskScope(p.UpstreamID, p.GroupName, p.ModelName)
+		p.AddressHash = service.TaskDigest(up.BaseURL)
+		p.JobState = ""
+		overrides, _ := entry.Configured[billing_setting.PluginBillingExprOption].(map[string]any)
+		p.LastExpr, _ = overrides[p.Plugin].(string)
+		p.OriginalExpr = p.LastExpr
+		policies = append(policies, p)
+	}
+	return policies, true
 }
 
 func ApproveTaskPricePolicy(c *gin.Context) {
 	if _, ok := requireBrowserSession(c); !ok {
 		return
 	}
-	var req model.PriceSyncTaskPolicy
-	if common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 8192), &req) != nil ||
-		req.ModelName == "" || len(req.ModelName) > 191 || req.GroupName == "" || len(req.GroupName) > 191 ||
-		strings.ContainsAny(req.ModelName, ",\r\n") || strings.Contains(req.ModelName, "::") ||
-		req.ModelName != strings.TrimSpace(req.ModelName) || req.Revision < 0 {
+	var body struct {
+		model.PriceSyncTaskPolicy
+		Items []taskBatchApproval `json:"items"`
+	}
+	if common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 128*1024), &body) != nil ||
+		(body.Items == nil && !validTaskIdentity(body.PriceSyncTaskPolicy)) ||
+		(body.Items != nil && (body.ModelName != "" || len(body.Items) < 2 || len(body.Items) > 20)) {
 		taskFailure(c, 400, "INVALID_TASK_POLICY")
 		return
 	}
+	req := body.PriceSyncTaskPolicy
 	req.Scope = service.TaskScope(req.UpstreamID, req.GroupName, req.ModelName)
 	if middleware.RequireSecurityProof(c, service.VerificationOperation{Scope: service.VerificationScopePriceSyncTask}) == nil {
 		return
 	}
 	operation_setting.UpstreamPriceSyncConfigWrites.Lock()
 	defer operation_setting.UpstreamPriceSyncConfigWrites.Unlock()
+	if body.Items != nil {
+		policies, ok := checkTaskBatch(body.Items)
+		if !ok || model.CreatePriceSyncTaskPolicies(policies) != nil {
+			taskFailure(c, 409, "TASK_POLICY_CHANGED")
+			return
+		}
+		for _, policy := range policies {
+			recordManageAudit(c, "price_sync.task_policy", map[string]any{"scope": policy.Scope, "enabled": true, "plugin": policy.Plugin, "version": policy.Version, "batch_size": len(policies)})
+		}
+		common.ApiSuccess(c, gin.H{"approved": len(policies)})
+		return
+	}
 	saved, err := model.GetPriceSyncTaskPolicy(req.Scope)
 	if err != nil || req.Revision != saved.Revision {
 		taskFailure(c, 409, "TASK_POLICY_CHANGED")
@@ -107,6 +219,13 @@ func ApproveTaskPricePolicy(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{"revision": req.Revision + 1})
 }
 
+func currentTaskRuntime(r service.TaskPriceResult) bool {
+	return len(r.Protocols) == 1 && taskRuntimeMatches(model.PriceSyncTaskPolicy{
+		Plugin: r.Plugin, Version: r.PluginVersion, Digest: r.SHA256,
+		ModelName: r.Input.Model, Protocol: r.Protocols[0],
+	})
+}
+
 func CheckTaskPrices(c *gin.Context) {
 	var req struct {
 		Items []service.TaskPriceInput `json:"items"`
@@ -135,6 +254,10 @@ func CheckTaskPrices(c *gin.Context) {
 			r.State = "unknown"
 			r.Unsafe = false
 		}
+		if r.PriceCurrent && !currentTaskRuntime(r) {
+			r.PriceCurrent = false
+			r.State = "unknown"
+		}
 		results = append(results, r)
 	}
 	common.ApiSuccess(c, gin.H{"items": results})
@@ -150,6 +273,9 @@ type taskWriteRequest struct {
 }
 
 func taskWriteAllowed(item service.TaskPriceInput) bool {
+	if item.InspectOnly {
+		return false
+	}
 	common.OptionMapRWMutex.RLock()
 	enabled := common.OptionMap[operation_setting.UpstreamPriceSyncEnabledOptionKey] == "true" && common.OptionMap[operation_setting.UpstreamPriceSyncLockedOptionKey] == "false"
 	common.OptionMapRWMutex.RUnlock()
