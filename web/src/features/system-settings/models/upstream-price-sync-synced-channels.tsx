@@ -69,6 +69,7 @@ const BY_ADDRESS = '_address'
 
 type UpstreamPriceSyncSyncedChannelsProps = {
   form: UseFormReturn<PriceSyncSettings>
+  focusId?: number
 }
 
 export function UpstreamPriceSyncSyncedChannels(
@@ -112,8 +113,8 @@ export function UpstreamPriceSyncSyncedChannels(
           {t('No channels are synced yet.')}
         </p>
       ) : (
-        <Table>
-          <TableHeader>
+        <Table className='block lg:table'>
+          <TableHeader className='hidden lg:table-header-group'>
             <TableRow>
               <TableHead>{t('Channel')}</TableHead>
               <TableHead>{t('Upstream')}</TableHead>
@@ -124,48 +125,103 @@ export function UpstreamPriceSyncSyncedChannels(
               </TableHead>
             </TableRow>
           </TableHeader>
-          <TableBody>
-            {rows.fields.map((row, index) => (
-              <TableRow key={row.id}>
-                <TableCell className='min-w-48 align-top'>
-                  <FormField
-                    control={form.control}
-                    name={`channels.${index}.channel_id`}
-                    render={({ field }) => {
-                      const items = channels.map((channel) => ({
-                        value: String(channel.id),
-                        label: `#${channel.id} ${channel.name}`,
-                      }))
-                      if (
-                        field.value > 0 &&
-                        !items.some(
-                          (item) => item.value === String(field.value)
+          <TableBody className='block lg:table-row-group [&>tr]:h-auto'>
+            {rows.fields.map((row, index) =>
+              props.focusId !== undefined &&
+              row.channel_id !== props.focusId ? null : (
+                <TableRow
+                  key={row.id}
+                  className='grid grid-cols-2 gap-2 lg:table-row'
+                >
+                  <TableCell className='col-span-full min-w-0 align-top lg:min-w-48'>
+                    <span className='text-xs lg:hidden'>{t('Channel')}</span>
+                    <FormField
+                      control={form.control}
+                      name={`channels.${index}.channel_id`}
+                      render={({ field }) => {
+                        const items = channels.map((channel) => ({
+                          value: String(channel.id),
+                          label: `#${channel.id} ${channel.name}`,
+                        }))
+                        if (
+                          field.value > 0 &&
+                          !items.some(
+                            (item) => item.value === String(field.value)
+                          )
+                        ) {
+                          items.push({
+                            value: String(field.value),
+                            label: `#${field.value}`,
+                          })
+                        }
+                        return (
+                          <FormItem>
+                            <Select
+                              items={items}
+                              value={field.value > 0 ? String(field.value) : ''}
+                              onValueChange={(value) =>
+                                selectChannel(index, Number(value))
+                              }
+                            >
+                              <FormControl>
+                                <SelectTrigger
+                                  className='w-full min-w-0'
+                                  aria-label={t('Channel')}
+                                >
+                                  <SelectValue
+                                    placeholder={t('Select a channel')}
+                                  />
+                                </SelectTrigger>
+                              </FormControl>
+                              <SelectContent alignItemWithTrigger={false}>
+                                <SelectGroup>
+                                  {items.map((item) => (
+                                    <SelectItem
+                                      key={item.value}
+                                      value={item.value}
+                                    >
+                                      {item.label}
+                                    </SelectItem>
+                                  ))}
+                                </SelectGroup>
+                              </SelectContent>
+                            </Select>
+                            {form.watch(`channels.${index}.auto_created`) && (
+                              <Badge variant='secondary' className='mt-1'>
+                                {t('Created by the service')}
+                              </Badge>
+                            )}
+                            <FormMessage />
+                          </FormItem>
                         )
-                      ) {
-                        items.push({
-                          value: String(field.value),
-                          label: `#${field.value}`,
-                        })
-                      }
-                      return (
+                      }}
+                    />
+                  </TableCell>
+                  <TableCell className='col-span-full min-w-0 align-top lg:min-w-36'>
+                    <span className='text-xs lg:hidden'>{t('Upstream')}</span>
+                    <FormField
+                      control={form.control}
+                      name={`channels.${index}.upstream_id`}
+                      render={({ field }) => (
                         <FormItem>
                           <Select
-                            items={items}
-                            value={field.value > 0 ? String(field.value) : ''}
+                            items={upstreamItems}
+                            value={field.value || BY_ADDRESS}
                             onValueChange={(value) =>
-                              selectChannel(index, Number(value))
+                              field.onChange(value === BY_ADDRESS ? '' : value)
                             }
                           >
                             <FormControl>
-                              <SelectTrigger aria-label={t('Channel')}>
-                                <SelectValue
-                                  placeholder={t('Select a channel')}
-                                />
+                              <SelectTrigger
+                                className='w-full min-w-0'
+                                aria-label={t('Upstream')}
+                              >
+                                <SelectValue />
                               </SelectTrigger>
                             </FormControl>
                             <SelectContent alignItemWithTrigger={false}>
                               <SelectGroup>
-                                {items.map((item) => (
+                                {upstreamItems.map((item) => (
                                   <SelectItem
                                     key={item.value}
                                     value={item.value}
@@ -176,109 +232,80 @@ export function UpstreamPriceSyncSyncedChannels(
                               </SelectGroup>
                             </SelectContent>
                           </Select>
-                          {form.watch(`channels.${index}.auto_created`) && (
-                            <Badge variant='secondary' className='mt-1'>
-                              {t('Created by the service')}
-                            </Badge>
-                          )}
+                        </FormItem>
+                      )}
+                    />
+                  </TableCell>
+                  <TableCell className='col-span-full min-w-0 align-top lg:min-w-40'>
+                    <span className='text-xs lg:hidden'>
+                      {t('Upstream group')}
+                    </span>
+                    <FormField
+                      control={form.control}
+                      name={`channels.${index}.upstream_group`}
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormControl>
+                            <Input
+                              {...field}
+                              aria-label={t('Upstream group')}
+                            />
+                          </FormControl>
                           <FormMessage />
                         </FormItem>
-                      )
-                    }}
-                  />
-                </TableCell>
-                <TableCell className='min-w-36 align-top'>
-                  <FormField
-                    control={form.control}
-                    name={`channels.${index}.upstream_id`}
-                    render={({ field }) => (
-                      <FormItem>
-                        <Select
-                          items={upstreamItems}
-                          value={field.value || BY_ADDRESS}
-                          onValueChange={(value) =>
-                            field.onChange(value === BY_ADDRESS ? '' : value)
-                          }
-                        >
+                      )}
+                    />
+                  </TableCell>
+                  <TableCell className='align-top'>
+                    <span className='text-xs lg:hidden'>{t('Locked')}</span>
+                    <FormField
+                      control={form.control}
+                      name={`channels.${index}.auto_apply`}
+                      render={({ field }) => (
+                        <FormItem>
                           <FormControl>
-                            <SelectTrigger aria-label={t('Upstream')}>
-                              <SelectValue />
-                            </SelectTrigger>
+                            <Switch
+                              aria-label={t('Locked')}
+                              checked={!field.value}
+                              onCheckedChange={(locked) =>
+                                field.onChange(!locked)
+                              }
+                            />
                           </FormControl>
-                          <SelectContent alignItemWithTrigger={false}>
-                            <SelectGroup>
-                              {upstreamItems.map((item) => (
-                                <SelectItem key={item.value} value={item.value}>
-                                  {item.label}
-                                </SelectItem>
-                              ))}
-                            </SelectGroup>
-                          </SelectContent>
-                        </Select>
-                      </FormItem>
-                    )}
-                  />
-                </TableCell>
-                <TableCell className='min-w-40 align-top'>
-                  <FormField
-                    control={form.control}
-                    name={`channels.${index}.upstream_group`}
-                    render={({ field }) => (
-                      <FormItem>
-                        <FormControl>
-                          <Input {...field} aria-label={t('Upstream group')} />
-                        </FormControl>
-                        <FormMessage />
-                      </FormItem>
-                    )}
-                  />
-                </TableCell>
-                <TableCell className='align-top'>
-                  <FormField
-                    control={form.control}
-                    name={`channels.${index}.auto_apply`}
-                    render={({ field }) => (
-                      <FormItem>
-                        <FormControl>
-                          <Switch
-                            aria-label={t('Locked')}
-                            checked={!field.value}
-                            onCheckedChange={(locked) =>
-                              field.onChange(!locked)
-                            }
-                          />
-                        </FormControl>
-                      </FormItem>
-                    )}
-                  />
-                </TableCell>
-                <TableCell className='align-top'>
-                  <Button
-                    type='button'
-                    variant='ghost'
-                    size='icon'
-                    aria-label={t('Remove channel')}
-                    onClick={() => rows.remove(index)}
-                  >
-                    <Trash2 aria-hidden='true' />
-                  </Button>
-                </TableCell>
-              </TableRow>
-            ))}
+                        </FormItem>
+                      )}
+                    />
+                  </TableCell>
+                  <TableCell className='align-top'>
+                    <Button
+                      type='button'
+                      variant='ghost'
+                      size='icon'
+                      aria-label={t('Unbind channel')}
+                      onClick={() => rows.remove(index)}
+                    >
+                      <Trash2 aria-hidden='true' />
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              )
+            )}
           </TableBody>
         </Table>
       )}
-      <div>
-        <Button
-          type='button'
-          variant='outline'
-          size='sm'
-          onClick={() => rows.append({ ...NEW_CHANNEL })}
-        >
-          <Plus aria-hidden='true' />
-          {t('Add channel')}
-        </Button>
-      </div>
+      {props.focusId === undefined && (
+        <div>
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            onClick={() => rows.append({ ...NEW_CHANNEL })}
+          >
+            <Plus aria-hidden='true' />
+            {t('Add channel')}
+          </Button>
+        </div>
+      )}
     </div>
   )
 }

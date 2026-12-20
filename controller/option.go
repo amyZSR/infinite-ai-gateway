@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -87,7 +88,7 @@ func GetOptions(c *gin.Context) {
 	optionValues := make(map[string]string)
 	common.OptionMapRWMutex.Lock()
 	for k, v := range common.OptionMap {
-		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" || k == operation_setting.UpstreamPriceSyncConfigRevisionKey {
+		if k == "PriceSyncTaskPages" || k == "PriceSyncTaskProtocol" || k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" || k == operation_setting.UpstreamPriceSyncConfigRevisionKey {
 			continue
 		}
 		value := common.Interface2String(v)
@@ -112,6 +113,8 @@ func GetOptions(c *gin.Context) {
 		Key: "ResendKeyConfigured", Value: strconv.FormatBool(strings.TrimSpace(common.OptionMap["ResendApiKey"]) != ""),
 	}, &model.Option{
 		Key: "PriceSyncTaskProtocol", Value: "1",
+	}, &model.Option{
+		Key: "PriceSyncTaskPages", Value: "1",
 	}, &model.Option{
 		Key: operation_setting.UpstreamPriceSyncConfigRevisionKey, Value: operation_setting.UpstreamPriceSyncConfigRevision(),
 	})
@@ -141,8 +144,9 @@ func GetOptions(c *gin.Context) {
 }
 
 type OptionUpdateRequest struct {
-	Key   string `json:"key"`
-	Value any    `json:"value"`
+	TaskRows json.RawMessage `json:"task_rows,omitempty"`
+	Key      string          `json:"key"`
+	Value    any             `json:"value"`
 }
 
 func UpdatePasskeyDomains(c *gin.Context) {
@@ -439,7 +443,9 @@ func UpdateOption(c *gin.Context) {
 		}
 	}
 	switch option.Key {
-	case operation_setting.UpstreamPriceSyncChannelsOptionKey, operation_setting.UpstreamPriceSyncReportOptionKey:
+	case operation_setting.UpstreamPriceSyncReportOptionKey:
+		err = storeTaskReport(option.Value.(string), option.TaskRows)
+	case operation_setting.UpstreamPriceSyncChannelsOptionKey:
 		err = model.UpdateOptionsBulk(map[string]string{option.Key: option.Value.(string)})
 	default:
 		err = model.UpdateOption(option.Key, option.Value.(string))

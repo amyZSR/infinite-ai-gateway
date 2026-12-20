@@ -61,6 +61,7 @@ const defaultModelSettings: ModelSettings = {
   'upstream_price_sync.notify': '',
   'upstream_price_sync.channels': '[]',
   'upstream_price_sync.report': '',
+  PriceSyncConfigRevision: '',
   ModelPrice: '',
   ModelRatio: '',
   CacheRatio: '',

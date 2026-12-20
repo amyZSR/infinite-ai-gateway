@@ -146,7 +146,10 @@ func ApproveTaskPricePolicy(c *gin.Context) {
 	}
 	var body struct {
 		model.PriceSyncTaskPolicy
-		Items []taskBatchApproval `json:"items"`
+		Batch     string              `json:"batch"`
+		CheckedAt int64               `json:"checked_at"`
+		ChannelID int                 `json:"channel_id"`
+		Items     []taskBatchApproval `json:"items"`
 	}
 	if common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 128*1024), &body) != nil ||
 		(body.Items == nil && !validTaskIdentity(body.PriceSyncTaskPolicy)) ||
@@ -159,8 +162,39 @@ func ApproveTaskPricePolicy(c *gin.Context) {
 	if middleware.RequireSecurityProof(c, service.VerificationOperation{Scope: service.VerificationScopePriceSyncTask}) == nil {
 		return
 	}
+	var inputs []service.TaskPriceInput
+	var requested []model.PriceSyncTaskPolicy
+	if req.Enabled || body.Items != nil {
+		var keys []service.TaskComparisonKey
+		if body.Items != nil {
+			for _, item := range body.Items {
+				requested = append(requested, item.Policy)
+				keys = append(keys, service.TaskComparisonKey{UpstreamID: item.Policy.UpstreamID, Group: item.Policy.GroupName, Model: item.Policy.ModelName, ChannelID: item.Input.ChannelID})
+			}
+		} else {
+			requested = []model.PriceSyncTaskPolicy{req}
+			keys = []service.TaskComparisonKey{{UpstreamID: req.UpstreamID, Group: req.GroupName, Model: req.ModelName, ChannelID: body.ChannelID}}
+		}
+		if !currentTaskReport().matches(body.Batch, body.CheckedAt) {
+			taskFailure(c, 409, "TASK_POLICY_CHANGED")
+			return
+		}
+		var ok bool
+		inputs, ok = service.LiveTaskInputs(c.Request.Context(), keys)
+		if !ok {
+			taskFailure(c, 409, "TASK_POLICY_CHANGED")
+			return
+		}
+	}
 	operation_setting.UpstreamPriceSyncConfigWrites.Lock()
 	defer operation_setting.UpstreamPriceSyncConfigWrites.Unlock()
+	if len(inputs) > 0 {
+		report := currentTaskReport()
+		if !report.matches(body.Batch, body.CheckedAt) || !reviewMatchesReport(report, inputs, requested, body.Items != nil) {
+			taskFailure(c, 409, "TASK_POLICY_CHANGED")
+			return
+		}
+	}
 	if body.Items != nil {
 		policies, ok := checkTaskBatch(body.Items)
 		if !ok || model.CreatePriceSyncTaskPolicies(policies) != nil {
@@ -187,7 +221,7 @@ func ApproveTaskPricePolicy(c *gin.Context) {
 		req.Enabled = false
 	} else {
 		up, found := service.TaskSource(req.UpstreamID)
-		if !found || !validTaskHash(req.Contract) || !validTaskHash(req.Digest) || req.Plugin == "" || len(req.Plugin) > 30 ||
+		if !found || slices.Contains(up.ExcludedGroups, req.GroupName) || !validTaskHash(req.Contract) || !validTaskHash(req.Digest) || req.Plugin == "" || len(req.Plugin) > 30 ||
 			strings.ContainsAny(req.Plugin, ":/\\ \r\n") || len(req.Branch) > 128 || req.Version == "" || len(req.Version) > 64 ||
 			req.Protocol == "" || len(req.Protocol) > 48 || strings.TrimSpace(req.Evidence) == "" || len(req.Evidence) > 128 {
 			taskFailure(c, 400, "INVALID_TASK_POLICY")
@@ -200,8 +234,12 @@ func ApproveTaskPricePolicy(c *gin.Context) {
 		req.BoundChannel = 0
 		req.VerifiedChannel = 0
 		snapshot, err := model.GetModelPricingSnapshot([]string{req.ModelName})
-		if err != nil {
+		if err != nil || len(snapshot.Entries) != 1 {
 			taskFailure(c, 503, "TASK_SNAPSHOT_UNAVAILABLE")
+			return
+		}
+		if !validSingleReview(service.CheckTaskPrice(inputs[0], snapshot.Entries[0]), req) {
+			taskFailure(c, 409, "TASK_POLICY_CHANGED")
 			return
 		}
 		overrides, _ := snapshot.Entries[0].Configured[billing_setting.PluginBillingExprOption].(map[string]any)
@@ -545,4 +583,88 @@ func runPriceSyncInstall(p model.PriceSyncTaskPolicy, rule service.TaskRule, ite
 	if err := model.QuarantinePriceSyncPlugin(plugin); err == nil {
 		_ = SyncTaskPluginsOnceContext(context.Background())
 	}
+}
+
+func reviewMatchesReport(report taskReportHeader, inputs []service.TaskPriceInput, policies []model.PriceSyncTaskPolicy, batch bool) bool {
+	if len(inputs) == 0 || len(inputs) != len(policies) {
+		return false
+	}
+	type diagnostic struct {
+		service.TaskComparisonKey
+		InspectOnly  bool              `json:"inspect_only"`
+		State        string            `json:"state"`
+		Contracts    map[string]string `json:"contracts"`
+		Hashes       map[string]string `json:"rule_hashes"`
+		PriceCurrent bool              `json:"price_current"`
+	}
+	rows := make(map[service.TaskComparisonKey]diagnostic)
+	for _, raw := range report.Rows {
+		var row diagnostic
+		if common.Unmarshal(raw, &row) != nil {
+			return false
+		}
+		if _, duplicate := rows[row.TaskComparisonKey]; duplicate {
+			return false
+		}
+		rows[row.TaskComparisonKey] = row
+	}
+	for i, input := range inputs {
+		p := policies[i]
+		row, ok := rows[service.TaskComparisonKey{UpstreamID: p.UpstreamID, Group: p.GroupName, ChannelID: input.ChannelID, Model: p.ModelName}]
+		if !ok || row.InspectOnly || row.Contracts[p.Branch] == "" || row.Contracts[p.Branch] != p.Contract ||
+			len(row.Hashes) != len(input.Rules) || (batch && (row.State != "approval_required" || !row.PriceCurrent || len(input.Rules) != 1)) {
+			return false
+		}
+		for _, rule := range input.Rules {
+			if row.Hashes[rule.Branch] != service.TaskDigest(rule.Expr) {
+				return false
+			}
+		}
+		if batch {
+			snap, err := model.GetModelPricingSnapshot([]string{input.Model})
+			if err != nil || len(snap.Entries) != 1 {
+				return false
+			}
+			current := service.CheckTaskPrice(input, snap.Entries[0])
+			if current.State != "approval_required" || !current.PriceCurrent || current.Contracts[p.Branch] != p.Contract || current.Branch != p.Branch {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validSingleReview(r service.TaskPriceResult, p model.PriceSyncTaskPolicy) bool {
+	if r.Contracts[p.Branch] == "" || r.Contracts[p.Branch] != p.Contract || len(r.BranchIssues[p.Branch]) > 0 || r.Input.InspectOnly {
+		return false
+	}
+	if r.Input.ChannelID == 0 && !p.Bind {
+		return false
+	}
+	switch r.State {
+	case "approval_required":
+		if r.Channel != nil && (!r.PriceCurrent || !currentTaskRuntime(r)) {
+			return false
+		}
+	case "binding_required":
+		if !p.Bind {
+			return false
+		}
+	case "plugin_missing":
+		return p.Install && p.Bind
+	case "branch_ambiguous":
+		if len(r.Input.Rules) < 2 || len(r.BranchIssues[p.Branch]) != 0 {
+			return false
+		}
+	case "verification_required", "stopped", "synced", "candidate", "publish", "price", "prepare":
+		if !r.Managed {
+			return false
+		}
+		if r.SHA256 == "" {
+			return r.Policy.Plugin == p.Plugin && r.Policy.Version == p.Version && r.Policy.Digest == p.Digest && r.Policy.Protocol == p.Protocol
+		}
+	default:
+		return false
+	}
+	return r.Plugin == p.Plugin && r.PluginVersion == p.Version && r.SHA256 == p.Digest && slices.Contains(r.Protocols, p.Protocol)
 }

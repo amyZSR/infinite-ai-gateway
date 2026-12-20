@@ -47,7 +47,7 @@ async function show(rows: TaskPriceRow[]) {
       <TaskPricePanel source='demo' rows={rows} />
     </QueryClientProvider>
   )
-  await user.click(screen.getByRole('button', { name: 'Task pricing' }))
+  await user.click(screen.getByRole('button', { name: /^All \(/ }))
   return user
 }
 async function select(
@@ -81,13 +81,13 @@ describe('task price comparison', () => {
       await screen.findByRole('checkbox', { name: 'Select clip' })
     )
     expect(
-      screen.getByRole('button', { name: /Review selected changes/ })
+      screen.getByRole('button', { name: /Batch approval/ })
     ).toBeInTheDocument()
     await select(user, 'Channel', '#7 · video')
     expect(screen.queryByText('elsewhere')).not.toBeInTheDocument()
     expect(
-      screen.queryByRole('button', { name: /Review selected changes/ })
-    ).not.toBeInTheDocument()
+      screen.getByRole('button', { name: /Batch approval/ })
+    ).toBeDisabled()
     await select(user, 'Plugin', 'video-driver')
     expect(screen.queryByText('alternate')).not.toBeInTheDocument()
     await select(user, 'Task billing type', 'Per request')
@@ -183,5 +183,79 @@ describe('task price comparison', () => {
     expect(
       screen.queryByRole('button', { name: 'Review' })
     ).not.toBeInTheDocument()
+  })
+})
+
+describe('Task pricing queue', () => {
+  it('counts each model once, paginates, and clears approvals when searching', async () => {
+    const user = await show([
+      ...Array.from({ length: 19 }, (_, index) =>
+        task(`clip-${index}`, { listed: index < 5 })
+      ),
+      ...['protocol_mismatch', 'branch_ambiguous', 'plugin_missing'].map(
+        (state) => task(state, { state, review: undefined })
+      ),
+      ...['a', 'b', 'c'].map((key) =>
+        task(`archive-${key}`, { inspect_only: true })
+      ),
+    ])
+    const button = (name: string) => screen.getByRole('button', { name })
+    expect(button('All (25)')).toHaveAttribute('aria-pressed', 'true')
+    expect(button('Approval required (19)')).toBeInTheDocument()
+    expect(button('Needs adaptation (3)')).toBeInTheDocument()
+    expect(button('Managed (0)')).toBeInTheDocument()
+    await user.click(button('Diagnostics only (3)'))
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Approve' })
+    ).not.toBeInTheDocument()
+    await user.click(button('Approval required (19)'))
+    await user.click(
+      await screen.findByRole('checkbox', { name: 'Select clip-0' })
+    )
+    await user.click(button('Go to next page'))
+    await user.click(screen.getByRole('checkbox', { name: 'Select clip-18' }))
+    expect(button('Batch approval (2/20)')).toBeEnabled()
+    await user.type(screen.getByRole('searchbox'), 'clip-17')
+    expect(screen.getByText('clip-17')).toBeInTheDocument()
+    expect(button('Batch approval (0/20)')).toBeDisabled()
+  })
+  it('requires two models and stops at twenty across pages', async () => {
+    const user = await show(
+      Array.from({ length: 21 }, (_, i) => task(`item-${i}`, {}))
+    )
+    const button = (name: string) => screen.getByRole('button', { name })
+    for (let i = 0; i < 20; i++) {
+      if (i === 10) await user.click(button('Go to next page'))
+      await user.click(
+        await screen.findByRole('checkbox', { name: `Select item-${i}` })
+      )
+      if (i === 0) expect(button('Batch approval (1/20)')).toBeDisabled()
+      if (i === 1) expect(button('Batch approval (2/20)')).toBeEnabled()
+    }
+    await user.click(button('Go to next page'))
+    expect(button('Batch approval (20/20)')).toBeEnabled()
+    const extra = screen.getByRole('checkbox', { name: 'Select item-20' })
+    expect(extra).toHaveAttribute('aria-disabled', 'true')
+    await user.click(extra)
+    expect(extra).not.toBeChecked()
+    expect(button('Batch approval (20/20)')).toBeEnabled()
+  }, 15000)
+
+  it('keeps model selection scoped to its upstream, even with identical names', async () => {
+    const other = task('same', { upstream_id: 'other' })
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, data: [] },
+    })
+    const user = userEvent.setup()
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TaskPricePanel source='' rows={[task('same'), other]} />
+      </QueryClientProvider>
+    )
+    const checks = await screen.findAllByRole('checkbox')
+    expect(checks).toHaveLength(2)
+    await user.click(checks[0])
+    expect(checks[1]).toHaveAttribute('aria-disabled', 'true')
   })
 })

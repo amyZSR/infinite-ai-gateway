@@ -263,6 +263,7 @@ export type ModelSettings = {
   'upstream_price_sync.notify': string
   'upstream_price_sync.channels': string
   'upstream_price_sync.report': string
+  PriceSyncConfigRevision?: string
   ModelPrice: string
   ModelRatio: string
   CacheRatio: string

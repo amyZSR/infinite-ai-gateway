@@ -42,6 +42,7 @@ type TaskPriceInput struct {
 }
 
 type TaskPriceResult struct {
+	RuleHashes    map[string]string         `json:"rule_hashes,omitempty"`
 	Input         TaskPriceInput            `json:"-"`
 	Adapter       *TaskAdapter              `json:"adapter,omitempty"`
 	State         string                    `json:"state"`
@@ -372,6 +373,10 @@ func CheckTaskPrice(input TaskPriceInput, entry model.ModelPricingEntry) (r Task
 			r.State = "invalid_rule"
 			return
 		}
+		if r.RuleHashes == nil {
+			r.RuleHashes = make(map[string]string, len(input.Rules))
+		}
+		r.RuleHashes[rule.Branch] = TaskDigest(rule.Expr)
 		r.Contracts[rule.Branch] = taskContract(rule, input)
 		if len(input.Rules) == 1 && r.Contracts[rule.Branch] != "" {
 			r.Adapter = TaskAdapterFor(input.Model, rule)

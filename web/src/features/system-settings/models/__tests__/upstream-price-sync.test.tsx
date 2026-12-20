@@ -24,6 +24,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 
+import { getTaskRows } from '../../api'
 import { SettingsPageProvider } from '../../components/settings-page-context'
 import {
   DEFAULT_PRICE_SYNC_SETTINGS,
@@ -242,6 +243,7 @@ describe('Upstream price sync settings', () => {
       },
     })
     const user = renderPriceSync()
+    await user.click(screen.getByRole('tab', { name: 'Sync settings' }))
     await user.click(screen.getByRole('button', { name: /^Edit$/ }))
     await user.type(screen.getByLabelText('Markup'), '1')
     await user.type(screen.getByLabelText('Ratio limit'), '0')
@@ -280,6 +282,8 @@ describe('Upstream price sync settings', () => {
       },
     })
     const user = renderPriceSync()
+    await user.click(screen.getByRole('tab', { name: 'Groups and channels' }))
+    await user.click(screen.getByRole('button', { name: 'Synced channels' }))
     const lock = screen.getByRole('switch', { name: 'Locked' })
     await user.click(lock)
     await user.click(screen.getByRole('button', { name: 'Save Changes' }))
@@ -328,7 +332,7 @@ describe('Upstream price sync settings', () => {
       </QueryClientProvider>
     )
     const user = userEvent.setup()
-
+    await user.click(screen.getByRole('tab', { name: 'Sync settings' }))
     await user.clear(screen.getByLabelText('Upstream read interval (seconds)'))
     await user.type(
       screen.getByLabelText('Upstream read interval (seconds)'),
@@ -349,6 +353,7 @@ describe('Upstream price sync settings', () => {
   it('refuses an upstream reached over plain http from outside the server', async () => {
     const request = vi.spyOn(api, 'put')
     const user = renderPriceSync()
+    await user.click(screen.getByRole('tab', { name: 'Sync settings' }))
 
     await user.click(screen.getByRole('button', { name: /^Edit$/ }))
     await user.clear(screen.getByLabelText('Address'))
@@ -369,6 +374,7 @@ describe('Upstream price sync settings', () => {
       },
     })
     const user = renderPriceSync()
+    await user.click(screen.getByRole('tab', { name: 'Sync settings' }))
     await user.click(screen.getByRole('button', { name: /^Edit$/ }))
     await user.type(
       await screen.findByLabelText('Access token of Main'),
@@ -403,6 +409,7 @@ describe('Upstream price sync settings', () => {
       },
     })
     const user = renderPriceSync()
+    await user.click(screen.getByRole('tab', { name: 'Sync settings' }))
     const card = screen
       .getByText('Email notices', { selector: '[data-slot=card-title]' })
       .closest('[data-slot=card]') as HTMLElement
@@ -440,6 +447,7 @@ describe('Upstream price sync settings', () => {
       .spyOn(api, 'put')
       .mockResolvedValue({ data: { success: true } })
     const user = renderPriceSync()
+    await user.click(screen.getByRole('tab', { name: 'Sync settings' }))
     await user.clear(screen.getByLabelText('Default markup'))
     await user.type(screen.getByLabelText('Default markup'), '1')
     await user.clear(screen.getByLabelText('Default ratio limit'))
@@ -458,6 +466,8 @@ describe('Upstream price sync settings', () => {
       .spyOn(api, 'put')
       .mockResolvedValue({ data: { success: true } })
     const user = renderPriceSync()
+    await user.click(screen.getByRole('tab', { name: 'Groups and channels' }))
+    await user.click(screen.getByRole('button', { name: 'Synced channels' }))
 
     await user.click(screen.getByRole('switch', { name: 'Locked' }))
     await user.click(screen.getByRole('button', { name: 'Save Changes' }))
@@ -482,6 +492,7 @@ describe('Upstream price sync settings', () => {
       data: { success: false, message: 'Pricing was not saved' },
     })
     const user = renderPriceSync({ ...SYNCED, locked: true })
+    await user.click(screen.getByRole('tab', { name: 'Sync settings' }))
     await user.click(screen.getByRole('switch', { name: 'Global lock' }))
     await user.clear(screen.getByLabelText('Default ratio limit'))
     await user.type(screen.getByLabelText('Default ratio limit'), '1.2')
@@ -496,8 +507,16 @@ describe('Upstream price sync settings', () => {
 })
 
 describe('Upstream price sync layout', () => {
-  it('shows one upstream sync interval and no threshold controls', () => {
-    renderPriceSync()
+  it('shows one upstream sync interval and no threshold controls', async () => {
+    const user = renderPriceSync()
+    expect(screen.getByRole('tab', { name: /Task pricing/ })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
+    expect(
+      screen.queryByRole('button', { name: 'Edit' })
+    ).not.toBeInTheDocument()
+    await user.click(screen.getByRole('tab', { name: 'Sync settings' }))
 
     const titles = [
       'Switches',
@@ -505,9 +524,6 @@ describe('Upstream price sync layout', () => {
       'Upstream sync interval',
       'Upstreams',
       'Email notices',
-      'Synced channels',
-      'Sync report',
-      'Upstream groups',
     ].map((title) =>
       screen.getByText(title, { selector: '[data-slot=card-title]' })
     )
@@ -542,7 +558,8 @@ describe('Upstream price sync report', () => {
       ...REPORT,
       task_pricing: {
         total: 1,
-        checked_at: 1765000300,
+        checked_at: Math.floor(Date.now() / 1000),
+        batch: '0123456789abcdef',
         rows: [
           {
             group: 'demo',
@@ -578,10 +595,9 @@ describe('Upstream price sync report', () => {
   it('requires settlement evidence even for a built-in adapter', async () => {
     const request = vi.spyOn(api, 'put')
     const user = renderTaskReport()
-    await user.click(screen.getByRole('button', { name: /^Edit$/ }))
-    await user.click(screen.getByRole('button', { name: 'Task pricing' }))
+
     expect(await screen.findByText('example-video')).toBeInTheDocument()
-    const review = await screen.findByRole('button', { name: 'Review' })
+    const review = await screen.findByRole('button', { name: 'Match plugin' })
     await waitFor(() => expect(review).toBeEnabled())
     await user.click(review)
     expect(await screen.findByText('seconds (second)')).toBeInTheDocument()
@@ -593,6 +609,10 @@ describe('Upstream price sync report', () => {
     await user.type(
       screen.getByLabelText('Settlement test reference'),
       'sample-1'
+    )
+    expect(submit).toBeDisabled()
+    await user.click(
+      screen.getByRole('switch', { name: 'Allow automatic channel binding' })
     )
     expect(submit).toBeEnabled()
     expect(request).not.toHaveBeenCalled()
@@ -625,27 +645,29 @@ describe('Upstream price sync report', () => {
     const request = vi.spyOn(api, 'put')
     const user = renderPriceSync(SYNCED, {
       ...REPORT,
-      task_pricing: { checked_at: 1765000300, total: 4, rows },
+      task_pricing: {
+        checked_at: Math.floor(Date.now() / 1000),
+        batch: '0123456789abcdef',
+        total: 4,
+        rows,
+      },
     })
-    await user.click(screen.getByRole('button', { name: /^Edit$/ }))
-    await user.click(screen.getByRole('button', { name: 'Task pricing' }))
+
     await user.click(
       await screen.findByRole('checkbox', { name: 'Select first' })
     )
     expect(
       screen.queryByRole('checkbox', { name: 'Select excluded' })
     ).not.toBeInTheDocument()
-    expect(screen.getAllByRole('button', { name: 'Review' })).toHaveLength(3)
+    expect(screen.getAllByRole('button', { name: 'Approve' })).toHaveLength(3)
     expect(
       screen.getByRole('checkbox', { name: 'Select other' })
     ).toHaveAttribute('aria-disabled', 'true')
     expect(
-      screen.getByRole('button', { name: /Review selected changes/ })
+      screen.getByRole('button', { name: /Batch approval/ })
     ).toBeDisabled()
     await user.click(screen.getByRole('checkbox', { name: 'Select second' }))
-    await user.click(
-      screen.getByRole('button', { name: /Review selected changes/ })
-    )
+    await user.click(screen.getByRole('button', { name: /Batch approval/ }))
     const submit = await screen.findByRole('button', { name: 'Continue' })
     await user.type(
       screen.getByRole('textbox', { name: 'Settlement test reference first' }),
@@ -660,9 +682,9 @@ describe('Upstream price sync report', () => {
     expect(request).not.toHaveBeenCalled()
   })
 
-  it('distinguishes current prices from channel listings and review status', () => {
+  it('distinguishes current prices from channel listings and review status', async () => {
     if (!REPORT) throw new Error('Missing fixture')
-    renderPriceSync(SYNCED, {
+    const user = renderPriceSync(SYNCED, {
       ...REPORT,
       admission: [
         {
@@ -686,6 +708,7 @@ describe('Upstream price sync report', () => {
         },
       ],
     })
+    await user.click(screen.getByRole('tab', { name: 'Groups and channels' }))
     expect(screen.getByText('3 of 4 can be priced')).toBeInTheDocument()
     expect(screen.getByText('1 listed on channel')).toBeInTheDocument()
     expect(screen.getByText('Approval required · 3')).toBeInTheDocument()
@@ -694,8 +717,10 @@ describe('Upstream price sync report', () => {
     expect(screen.queryByText('0 of 7 can be priced')).not.toBeInTheDocument()
   })
 
-  it('shows an alert in words', () => {
-    renderPriceSync()
+  it('shows an alert in words', async () => {
+    await renderPriceSync().click(
+      screen.getByRole('tab', { name: 'Run history' })
+    )
 
     expect(
       screen.getByText(
@@ -705,8 +730,10 @@ describe('Upstream price sync report', () => {
     ).toBeInTheDocument()
   })
 
-  it('says why an upstream group is not resold', () => {
-    renderPriceSync()
+  it('says why an upstream group is not resold', async () => {
+    await renderPriceSync().click(
+      screen.getByRole('tab', { name: 'Groups and channels' })
+    )
 
     expect(
       screen.getByText('Not resold: no model can be priced here')
@@ -719,7 +746,10 @@ describe('Upstream price sync report', () => {
       .mockResolvedValue({ data: { success: true } })
     const user = renderPriceSync()
 
-    await user.click(screen.getByRole('button', { name: 'Check now' }))
+    await user.click(screen.getByRole('tab', { name: 'Run history' }))
+    await user.click(screen.getByRole('button', { name: 'Run full sync' }))
+    expect(request).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: 'Continue' }))
 
     await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
     expect(sentCommand(request)).toMatchObject({ action: 'check' })
@@ -738,7 +768,7 @@ describe('Upstream price sync report', () => {
     ).not.toBeInTheDocument()
   })
 
-  it('reads a report of the service from before this version without inventing counts', () => {
+  it('reads a report of the service from before this version without inventing counts', async () => {
     const old = parsePriceSyncReport(
       JSON.stringify({
         version: 1,
@@ -746,12 +776,14 @@ describe('Upstream price sync report', () => {
         removals: [{ id: 'r', channel_id: 3, total: 2 }],
       })
     )
-    renderPriceSync(SYNCED, old)
+    await renderPriceSync(SYNCED, old).click(
+      screen.getByRole('tab', { name: 'Groups and channels' })
+    )
 
     expect(screen.getByText('- groups, - models')).toBeInTheDocument()
   })
 
-  it('displays a valid empty upstream differently from an invalid response', () => {
+  it('displays a valid empty upstream differently from an invalid response', async () => {
     const report = parsePriceSyncReport(
       JSON.stringify({
         upstreams: [
@@ -773,14 +805,203 @@ describe('Upstream price sync report', () => {
         ],
       })
     )
-    renderPriceSync(SYNCED, report)
+    await renderPriceSync(SYNCED, report).click(
+      screen.getByRole('tab', { name: 'Groups and channels' })
+    )
     expect(screen.getAllByText('0 groups, 0 models').length).toBeGreaterThan(0)
     expect(screen.getByText('Invalid upstream response')).toBeInTheDocument()
   })
 
-  it('keeps Apply now unavailable while changes are turned off', () => {
-    renderPriceSync({ ...SYNCED, enabled: false })
+  it('keeps Apply now unavailable while changes are turned off', async () => {
+    await renderPriceSync({ ...SYNCED, enabled: false }).click(
+      screen.getByRole('tab', { name: 'Run history' })
+    )
 
     expect(screen.getByRole('button', { name: 'Apply now' })).toBeDisabled()
+  })
+})
+
+describe('Pricing workspace', () => {
+  it('sends a read-only preview and never a full check', async () => {
+    if (!REPORT) throw new Error('fixture')
+    const request = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = renderPriceSync(SYNCED, { ...REPORT, preview_supported: true })
+    await user.click(screen.getByRole('button', { name: 'Preview sync' }))
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
+    expect(sentCommand(request)).toMatchObject({
+      action: 'recheck_task',
+      preview: true,
+    })
+  })
+  it('keeps incomplete results read-only and filters a group from its count', async () => {
+    if (!REPORT) throw new Error('fixture')
+    const user = renderPriceSync(SYNCED, {
+      ...REPORT,
+      task_pricing: {
+        total: 10,
+        checked_at: 1,
+        rows: [
+          {
+            model: 'demo-a',
+            group: 'video',
+            upstream_id: 'main',
+            channel_id: 3,
+            state: 'protocol_mismatch',
+          },
+          {
+            model: 'demo-b',
+            upstream_id: 'main',
+            group: 'other',
+            channel_id: 4,
+            state: 'plugin_missing',
+          },
+        ],
+      },
+      admission: [
+        {
+          ...REPORT.admission[0],
+          group: 'video',
+          upstream_id: 'main',
+          needs_adaptation: 1,
+        },
+      ],
+    })
+    expect(screen.getByText(/Some results are omitted/)).toBeInTheDocument()
+    await user.click(screen.getByRole('tab', { name: 'Groups and channels' }))
+    await user.click(
+      screen.getByRole('button', { name: /Needs adaptation.*1/ })
+    )
+    expect(screen.getByText('demo-a')).toBeInTheDocument()
+    expect(screen.queryByText('demo-b')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Check protocol' }))
+    expect(
+      screen.queryByRole('button', { name: 'Continue' })
+    ).not.toBeInTheDocument()
+  })
+})
+
+describe('Pricing workspace safeguards', () => {
+  it('keeps edits on cancel and restores saved settings on discard', async () => {
+    const user = renderPriceSync()
+    const settings = screen.getByRole('tab', { name: 'Sync settings' })
+    await user.click(settings)
+    const field = screen.getByLabelText('Upstream read interval (seconds)')
+    await user.clear(field)
+    await user.type(field, '900')
+    await user.click(screen.getByRole('tab', { name: 'Run history' }))
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(field).toHaveValue(900)
+    await user.click(screen.getByRole('tab', { name: 'Run history' }))
+    await user.click(screen.getByRole('button', { name: 'Discard changes' }))
+    await user.click(settings)
+    expect(
+      screen.getByLabelText('Upstream read interval (seconds)')
+    ).toHaveValue(SYNCED.upstream_seconds)
+  })
+  it('offers suggestions for incompatible protocols without any write action', async () => {
+    if (!REPORT) throw new Error('fixture')
+    const request = vi.spyOn(api, 'put')
+    const user = renderPriceSync(SYNCED, {
+      ...REPORT,
+      task_pricing: {
+        total: 1,
+        checked_at: 1,
+        rows: [
+          {
+            model: 'demo',
+            state: 'protocol_mismatch',
+            upstream_id: 'main',
+            group: 'test',
+            channel_id: 3,
+          },
+        ],
+      },
+    })
+    await user.click(screen.getByRole('tab', { name: 'Automatic approval' }))
+    expect(screen.getByText(/Verify the channel type/)).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Approve' })
+    ).not.toBeInTheDocument()
+    expect(request).not.toHaveBeenCalled()
+  })
+  it('disables approval when the saved configuration has changed since the batch', () => {
+    const report = parsePriceSyncReport(
+      JSON.stringify({
+        task_pricing: {
+          config_revision: 'old',
+          batch: 'abc',
+          checked_at: 123,
+          total: 0,
+          rows: [],
+        },
+      }),
+      'current'
+    )
+    expect(report?.task_pricing?.stale).toBe(true)
+  })
+  it('displays the preview separately from the diagnostic snapshot', () => {
+    if (!REPORT) throw new Error('fixture')
+    renderPriceSync(SYNCED, {
+      ...REPORT,
+      last_command: {
+        id: 'demo',
+        action: 'recheck_task',
+        ok: true,
+        done_at: 100,
+        preview: {
+          total: 1,
+          counts: { delete: 1 },
+          changes: [{ kind: 'delete', target: 'demo', detail: '#1' }],
+        },
+      },
+    })
+    expect(
+      screen.getByText('Remove group and channel · demo · #1')
+    ).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Apply now' })
+    ).not.toBeInTheDocument()
+  })
+})
+
+describe('Task pricing snapshots', () => {
+  const firstPage = Array.from({ length: 100 }, (_, i) => ({
+    model: `sample-${i}`,
+  }))
+  const lastPage = [{ model: 'sample-100' }]
+  function page(rows: { model: string }[], batch = 'demo', total = 101) {
+    return { data: { success: true, data: { batch, total, rows } } }
+  }
+
+  it('reads every row of a multi-page snapshot in order', async () => {
+    const get = vi
+      .mocked(api.get)
+      .mockResolvedValueOnce(page(firstPage))
+      .mockResolvedValueOnce(page(lastPage))
+    const signal = new AbortController().signal
+    expect(await getTaskRows('demo', 101, signal)).toEqual([
+      ...firstPage,
+      ...lastPage,
+    ])
+    expect(get.mock.calls.map(([, config]) => config?.params)).toEqual([
+      { batch: 'demo', offset: 0 },
+      { batch: 'demo', offset: 100 },
+    ])
+  })
+
+  it.each([
+    ['another batch', page(lastPage, 'newer')],
+    ['changed row count', page(lastPage, 'demo', 102)],
+    ['missing tail', page([])],
+    ['unexpected extra rows', page([...lastPage, ...lastPage])],
+  ] as const)('rejects a partial snapshot with %s', async (_, tail) => {
+    vi.mocked(api.get)
+      .mockResolvedValueOnce(page(firstPage))
+      .mockResolvedValueOnce(tail)
+    await expect(
+      getTaskRows('demo', 101, new AbortController().signal)
+    ).rejects.toThrow('TASK_SNAPSHOT_UNAVAILABLE')
   })
 })

@@ -159,6 +159,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"DELETE /api/option/channel_affinity_cache":                  accessTokenScopeRule("option:write"),
 	"POST /api/option/rest_model_ratio":                          accessTokenScopeRule("option:write"),
 	"GET /api/option/waffo-pancake/catalog":                      accessTokenScopeRule("option:read"),
+	"GET /api/option/price_sync/task_rows":                       accessTokenSessionRule,
 	"GET /api/option/price_sync/task_policy":                     accessTokenSessionRule,
 	"POST /api/option/price_sync/task_compare":                   accessTokenSessionRule,
 	"PUT /api/option/price_sync/task_policy":                     accessTokenSessionRule,

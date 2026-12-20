@@ -100,6 +100,10 @@ func TestPriceSyncTaskFromApprovalToPublication(t *testing.T) {
 	require.Equal(t, "plugin_missing", first.State)
 	require.NotNil(t, first.Adapter)
 	p := model.PriceSyncTaskPolicy{Scope: service.TaskScope("demo", "demo", input.Model), UpstreamID: "demo", GroupName: "demo", ModelName: input.Model, Plugin: first.Adapter.Key, Version: first.Adapter.Version, Digest: first.Adapter.Digest, Protocol: first.Adapter.Protocol, AddressHash: service.TaskDigest(address), Contract: first.Contracts[""], Enabled: true, Bind: true, Install: true, Evidence: "fixture"}
+	require.True(t, validSingleReview(first, p))
+	unbound := p
+	unbound.Bind = false
+	assert.False(t, validSingleReview(first, unbound))
 	require.NoError(t, model.SavePriceSyncTaskPolicy(p))
 	prep := check()
 	require.Equal(t, "prepare", prep.State)
@@ -391,8 +395,14 @@ func TestPriceSyncTaskBatchGuards(t *testing.T) {
 		review := input
 		review.Rules = []service.TaskRule{{Mode: rule.Mode, Fields: rule.Fields}}
 		items = append(items, taskBatchApproval{Input: review, Version: entry.Version, PriceHash: r.PriceHash, Policy: model.PriceSyncTaskPolicy{ModelName: name, GroupName: "demo", UpstreamID: "demo", Enabled: true, Plugin: key, Version: r.PluginVersion, Digest: r.SHA256, Contract: r.Contracts[""], Protocol: r.Protocols[0], Evidence: "example-" + name}})
+		approval := items[len(items)-1].Policy
+		require.True(t, validSingleReview(r, approval))
+		wrongProtocol := approval
+		wrongProtocol.Protocol = "unsupported"
+		assert.False(t, validSingleReview(r, wrongProtocol))
 		entry.Configured[billing_setting.PluginBillingExprOption] = map[string]any{key: `tier("clip", 4)`}
 		require.False(t, service.CheckTaskPrice(input, entry).PriceCurrent)
+		assert.False(t, validSingleReview(service.CheckTaskPrice(input, entry), approval))
 		input.Rules = []service.TaskRule{rule, {Branch: "alternate", Mode: "tiered_expr", Expr: `tier("clip",u("other"))`}}
 		choice := service.CheckTaskPrice(input, entry)
 		require.Equal(t, "branch_ambiguous", choice.State)
@@ -423,6 +433,10 @@ func TestPriceSyncTaskBatchGuards(t *testing.T) {
 		mutate(&bad)
 		_, ok := checkTaskBatch([]taskBatchApproval{items[0], bad})
 		require.False(t, ok)
+	}
+	for _, n := range []int{1, 21} {
+		_, ok := checkTaskBatch(make([]taskBatchApproval, n))
+		assert.False(t, ok)
 	}
 	policies, ok := checkTaskBatch(items)
 	require.True(t, ok)
@@ -1140,4 +1154,95 @@ func TestPriceSyncTokenIsHandedOverAndReplaced(t *testing.T) {
 	for _, secret := range []string{first.Token, second.Token, third.Token, browser} {
 		assert.NotContains(t, string(encoded), secret)
 	}
+}
+
+func TestPriceSyncDiagnosticPagesAndApprovalGuards(t *testing.T) {
+	setupUpstreamPriceSyncTest(t)
+	now := time.Now().Unix()
+	batch := "1234567890abcdef"
+	up := operation_setting.UpstreamPriceSyncUpstreamsOptionKey
+	common.OptionMap[up] = `[{"id":"demo","base_url":"https://upstream.example","enabled":true}]`
+	header := taskReportHeader{Batch: batch, CheckedAt: now, Config: taskSettingsRevision(), Total: 1}
+	value, err := common.Marshal(map[string]any{"task_pricing": header})
+	require.NoError(t, err)
+	input := service.TaskPriceInput{Model: "example", Group: "demo", ChannelID: 1, UpstreamID: "demo", Rules: []service.TaskRule{{Expr: "example"}}}
+	policy := model.PriceSyncTaskPolicy{ModelName: "example", GroupName: "demo", UpstreamID: "demo", Contract: "approved"}
+	rows, err := common.Marshal([]map[string]any{{"model": "example", "group": "demo", "channel_id": 1, "upstream_id": "demo", "contracts": map[string]string{"": "approved"}, "rule_hashes": map[string]string{"": service.TaskDigest("example")}, "state": "approval_required", "price_current": true}})
+	require.NoError(t, err)
+	require.Error(t, storeTaskReport(string(value), []byte("[]")))
+	require.NoError(t, storeTaskReport(string(value), rows))
+	t.Cleanup(func() { taskPages.Lock(); taskPages.batch = ""; taskPages.rows = nil; taskPages.Unlock() })
+	report := currentTaskReport()
+	require.True(t, report.matches(batch, now))
+	assert.False(t, report.matches("another-batch", now))
+	assert.False(t, report.matches(batch, now-1))
+	expired := report
+	expired.CheckedAt = now - 3601
+	assert.False(t, expired.matches(batch, expired.CheckedAt))
+	assert.True(t, reviewMatchesReport(report, []service.TaskPriceInput{input}, []model.PriceSyncTaskPolicy{policy}, false))
+	input.ChannelID = 2
+	assert.False(t, reviewMatchesReport(report, []service.TaskPriceInput{input}, []model.PriceSyncTaskPolicy{policy}, false))
+	input.ChannelID = 1
+	input.Rules[0].Expr = "new"
+	assert.False(t, reviewMatchesReport(report, []service.TaskPriceInput{input}, []model.PriceSyncTaskPolicy{policy}, false))
+	report.Stale = true
+	assert.False(t, report.matches(batch, now))
+	common.OptionMap[up] = "[]"
+	assert.False(t, currentTaskReport().matches(batch, now))
+}
+
+func TestPriceSyncTaskRowsSessionAndPaging(t *testing.T) {
+	user, _ := setupAccessTokenAudit(t)
+	require.NoError(t, model.DB.Model(user).Update("role", common.RoleRootUser).Error)
+	require.NoError(t, model.DB.AutoMigrate(&model.Option{}))
+	router := newAccessTokenTestRouter()
+	const path = "/api/option/price_sync/task_rows"
+	router.GET(path, middleware.RootAuth(), ListTaskPriceRows)
+	_, browser := createAccessTokenTestSession(t, user.Id, "price-sync-pages")
+	const batch = "1234567890abcdef"
+	rows := make([]map[string]int, 101)
+	for i := range rows {
+		rows[i] = map[string]int{"index": i}
+	}
+	details, err := common.Marshal(rows)
+	require.NoError(t, err)
+	header := `{"task_pricing":{"batch":"` + batch + `","total":101,"rows":[]}}`
+	original := common.OptionMap
+	common.OptionMap = map[string]string{}
+	t.Cleanup(func() {
+		common.OptionMap = original
+		taskPages.Lock()
+		taskPages.batch, taskPages.rows = "", nil
+		taskPages.Unlock()
+	})
+	require.NoError(t, storeTaskReport(header, details))
+	request := func(id string, offset int) *httptest.ResponseRecorder {
+		url := fmt.Sprintf("%s?batch=%s&offset=%d", path, id, offset)
+		return accessTokenRequest(router, "GET", url, browser, "", "")
+	}
+	for _, offset := range []int{0, 100} {
+		response := request(batch, offset)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		require.Equal(t, "no-store", response.Header().Get("Cache-Control"))
+		var body struct {
+			Data struct {
+				Rows  []map[string]int `json:"rows"`
+				Total int              `json:"total"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
+		assert.Equal(t, len(rows), body.Data.Total)
+		assert.Equal(t, rows[offset:min(offset+100, len(rows))], body.Data.Rows)
+	}
+	assert.Equal(t, http.StatusConflict, request(batch, 101).Code)
+	assert.Equal(t, http.StatusConflict, request("newer", 0).Code)
+	taskPages.Lock()
+	taskPages.batch, taskPages.rows = "", nil
+	taskPages.Unlock()
+	assert.Equal(t, http.StatusConflict, request(batch, 0).Code)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, path, nil)
+	ListTaskPriceRows(c)
+	assert.Equal(t, http.StatusForbidden, recorder.Code)
 }

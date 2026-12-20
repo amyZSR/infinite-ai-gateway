@@ -104,31 +104,11 @@ func compareTaskPrices(ctx context.Context, key TaskComparisonKey, read priceSyn
 		return result, false
 	}
 	result.UpstreamRatio = ratio
-	input.Ordinary = item.OrdinaryPricing
-	// The worker sends [] even when there are no endpoints. The serialized
-	// value is part of the approval contract, so nil would change its hash.
-	input.Endpoints = make([]string, 0, len(item.SupportedEndpointTypes))
-	for _, e := range item.SupportedEndpointTypes {
-		input.Endpoints = append(input.Endpoints, string(e))
+	input, ok = taskInputForReview(input, item)
+	if !ok {
+		return TaskPriceComparison{}, false
 	}
-	slices.Sort(input.Endpoints)
-	input.Endpoints = slices.Compact(input.Endpoints)
-	if len(item.BillingPluginVariants) == 0 {
-		input.Rules = []TaskRule{{Mode: item.BillingMode, Expr: item.BillingExpr, Fields: item.BillingUsageSchema}}
-	} else {
-		for _, v := range item.BillingPluginVariants {
-			if strings.TrimSpace(v.PluginKey) == "" {
-				return TaskPriceComparison{}, false
-			}
-			input.Rules = append(input.Rules, TaskRule{Branch: v.PluginKey, Mode: v.BillingMode, Expr: v.BillingExpr, Fields: v.BillingUsageSchema})
-		}
-	}
-	seen := map[string]bool{}
 	for _, rule := range input.Rules {
-		if seen[rule.Branch] || len(rule.Branch) > 128 || len(rule.Expr) > 16384 || len(rule.Fields) > 64 {
-			return TaskPriceComparison{}, false
-		}
-		seen[rule.Branch] = true
 		result.Upstream = append(result.Upstream, TaskFormula{Branch: rule.Branch, Expr: rule.Expr})
 	}
 	snapshot, err := model.GetModelPricingSnapshot([]string{key.Model})
@@ -212,4 +192,72 @@ func comparisonModel(catalog, account []byte, key TaskComparisonKey) (model.Pric
 		return model.Pricing{}, 0, false
 	}
 	return *match, *ratio, true
+}
+
+func taskInputForReview(input TaskPriceInput, item model.Pricing) (TaskPriceInput, bool) {
+	input.Ordinary = item.OrdinaryPricing
+	// The worker sends [] even when there are no endpoints. The serialized
+	// value is part of the approval contract, so nil would change its hash.
+	input.Endpoints = make([]string, 0, len(item.SupportedEndpointTypes))
+	for _, e := range item.SupportedEndpointTypes {
+		input.Endpoints = append(input.Endpoints, string(e))
+	}
+	slices.Sort(input.Endpoints)
+	input.Endpoints = slices.Compact(input.Endpoints)
+	if len(item.BillingPluginVariants) == 0 {
+		input.Rules = []TaskRule{{Mode: item.BillingMode, Expr: item.BillingExpr, Fields: item.BillingUsageSchema}}
+	} else {
+		for _, v := range item.BillingPluginVariants {
+			if strings.TrimSpace(v.PluginKey) == "" {
+				return TaskPriceInput{}, false
+			}
+			input.Rules = append(input.Rules, TaskRule{Branch: v.PluginKey, Mode: v.BillingMode, Expr: v.BillingExpr, Fields: v.BillingUsageSchema})
+		}
+	}
+	seen := map[string]bool{}
+	for _, rule := range input.Rules {
+		if seen[rule.Branch] || len(rule.Branch) > 128 || len(rule.Expr) > 16384 || len(rule.Fields) > 64 {
+			return TaskPriceInput{}, false
+		}
+		seen[rule.Branch] = true
+	}
+
+	return input, true
+}
+
+// Read a single account-visible catalog per approval, before taking the
+// configuration write lock. Callers revalidate the revision under the lock.
+func LiveTaskInputs(ctx context.Context, keys []TaskComparisonKey) ([]TaskPriceInput, bool) {
+	if len(keys) == 0 || len(keys) > 20 {
+		return nil, false
+	}
+	first := keys[0]
+	up, ok := TaskSource(first.UpstreamID)
+	if !ok || slices.Contains(up.ExcludedGroups, first.Group) || !first.Valid() {
+		return nil, false
+	}
+	bindings := operation_setting.UpstreamPriceSyncChannels()
+	requireAccount := slices.ContainsFunc(bindings, func(b operation_setting.UpstreamPriceSyncChannel) bool {
+		return b.ChannelID == first.ChannelID && b.AutoCreated
+	})
+	catalog, account, ok := readPriceSyncCatalog(ctx, up, requireAccount, readPriceSyncURL)
+	if !ok {
+		return nil, false
+	}
+	inputs := make([]TaskPriceInput, 0, len(keys))
+	for _, key := range keys {
+		if !key.Valid() || key.UpstreamID != up.ID || key.ChannelID != first.ChannelID || key.Group != first.Group {
+			return nil, false
+		}
+		item, _, ok := comparisonModel(catalog, account, key)
+		if !ok {
+			return nil, false
+		}
+		input, ok := taskInputForReview(TaskPriceInput{UpstreamID: up.ID, Group: key.Group, ChannelID: key.ChannelID, Model: key.Model}, item)
+		if !ok {
+			return nil, false
+		}
+		inputs = append(inputs, input)
+	}
+	return inputs, true
 }

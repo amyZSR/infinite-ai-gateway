@@ -48,6 +48,14 @@ export function TaskFilterBar({
     options: Map<string, string>
   }[] = [
     { key: 'channel', label: t('Channel'), options: channels },
+    {
+      key: 'sale',
+      label: t('Listing status'),
+      options: new Map([
+        ['listed', t('On channel')],
+        ['unlisted', t('Not on channel')],
+      ]),
+    },
     { key: 'plugin', label: t('Plugin'), options: plugins },
     {
       key: 'billing',
@@ -68,7 +76,7 @@ export function TaskFilterBar({
           ...Array.from(options, ([value, name]) => ({ value, label: name })),
         ]
         return (
-          <div key={key} className='min-w-36 flex-1 space-y-1'>
+          <div key={key} className='min-w-32 flex-1 space-y-1'>
             <div className='text-muted-foreground text-xs'>{label}</div>
             <Select
               items={items}

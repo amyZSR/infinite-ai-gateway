@@ -152,7 +152,10 @@ const MODELS_SECTIONS = [
     build: (settings: ModelSettings) => (
       <UpstreamPriceSyncCard
         defaultValues={priceSyncSettingsFromOptions(settings)}
-        report={parsePriceSyncReport(settings['upstream_price_sync.report'])}
+        report={parsePriceSyncReport(
+          settings['upstream_price_sync.report'],
+          settings.PriceSyncConfigRevision
+        )}
       />
     ),
   },

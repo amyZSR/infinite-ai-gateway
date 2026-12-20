@@ -38,6 +38,7 @@ const WAIT_LIMIT_MS = 2 * 60 * 1000
 
 type CommandRequest = {
   action: PriceSyncAction
+  preview?: boolean
 }
 
 export function usePriceSyncCommand(report: PriceSyncReport | null) {

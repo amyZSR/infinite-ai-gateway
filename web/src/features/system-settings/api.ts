@@ -75,6 +75,38 @@ export async function getTaskPolicies() {
   return requireServerSuccess(res.data).data ?? []
 }
 
+export async function getTaskRows(
+  batch: string,
+  total: number,
+  signal: AbortSignal
+) {
+  const rows: TaskPriceRow[] = []
+  while (rows.length < total) {
+    const res = await api.get<{
+      success: boolean
+      message?: string
+      data?: { batch: string; total: number; rows: TaskPriceRow[] }
+    }>('/api/option/price_sync/task_rows', {
+      params: { batch, offset: rows.length },
+      signal,
+    })
+    const page = requireServerSuccess(res.data).data
+    if (
+      !page ||
+      page.batch !== batch ||
+      page.total !== total ||
+      !Array.isArray(page.rows) ||
+      !page.rows.length ||
+      page.rows.length > 100 ||
+      rows.length + page.rows.length > total
+    ) {
+      throw new Error('TASK_SNAPSHOT_UNAVAILABLE')
+    }
+    rows.push(...page.rows)
+  }
+  return rows
+}
+
 type TaskPriceComparison = {
   upstream: { branch: string; expr: string }[]
   upstream_ratio: number
@@ -103,14 +135,19 @@ export async function saveTaskPolicy(
     | {
         items: (NonNullable<TaskPriceRow['review']> & { policy: TaskPolicy })[]
       },
-  proofToken: string
+  proofToken: string,
+  snapshot: { batch?: string; checked_at?: number; channel_id?: number }
 ) {
   return authResult<{ revision?: number; approved?: number }>(
-    api.put('/api/option/price_sync/task_policy', policy, {
-      ...authRequestOptions,
-      headers: { 'X-Security-Proof': proofToken },
-      singleUseAuthorization: true,
-    }),
+    api.put(
+      '/api/option/price_sync/task_policy',
+      { ...policy, ...snapshot },
+      {
+        ...authRequestOptions,
+        headers: { 'X-Security-Proof': proofToken },
+        singleUseAuthorization: true,
+      }
+    ),
     'Failed to update settings'
   )
 }

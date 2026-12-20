@@ -57,7 +57,6 @@ import {
   type PriceSyncSettings,
   type PriceSyncUpstream,
 } from './lib/upstream-price-sync'
-import { TaskPricePanel } from './task-price-panel'
 import { UpstreamPriceSyncTemplate } from './upstream-price-sync-template'
 
 // A new upstream gets an id that stays: its token and its synced channels
@@ -82,6 +81,7 @@ function newUpstream(): PriceSyncUpstream {
 type UpstreamPriceSyncUpstreamsProps = {
   form: UseFormReturn<PriceSyncSettings>
   report: PriceSyncReport | null
+  onTasks: (source: string) => void
   tokens: Record<string, string>
   onTokenChange: (id: string, token: string) => void
 }
@@ -150,6 +150,16 @@ export function UpstreamPriceSyncUpstreams(
                       variant={latest.ok ? 'success' : 'danger'}
                       label={upstreamStateText(t, latest)}
                     />
+                  )}
+                  {props.report?.task_pricing && latest && (
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant='outline'
+                      onClick={() => props.onTasks(upstream.id)}
+                    >
+                      {t('Task pricing')}
+                    </Button>
                   )}
                   <CollapsibleTrigger
                     render={
@@ -423,14 +433,6 @@ export function UpstreamPriceSyncUpstreams(
                       )}
                     </CollapsibleContent>
                   </Collapsible>
-                  {props.report?.task_pricing && (
-                    <TaskPricePanel
-                      source={upstream.id}
-                      rows={props.report.task_pricing.rows.filter(
-                        (r) => r.upstream_id === upstream.id
-                      )}
-                    />
-                  )}
                   <div>
                     <Button
                       type='button'

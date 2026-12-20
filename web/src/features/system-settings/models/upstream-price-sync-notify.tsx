@@ -39,6 +39,7 @@ import {
 
 type UpstreamPriceSyncNotifyProps = {
   report: PriceSyncReport | null
+  onDraft?: (value: boolean) => void
   commands: ReturnType<typeof usePriceSyncCommand>
 }
 
@@ -65,6 +66,7 @@ export function UpstreamPriceSyncNotify(props: UpstreamPriceSyncNotifyProps) {
       const status = await updatePriceSyncCredentials({ recipients: addresses })
       queryClient.setQueryData(PRICE_SYNC_CREDENTIALS_KEY, status)
       setRecipients('')
+      props.onDraft?.(false)
       setClearing(false)
       toast.success(t('Saved for the price sync service'))
     } catch (error) {
@@ -87,7 +89,10 @@ export function UpstreamPriceSyncNotify(props: UpstreamPriceSyncNotifyProps) {
             id='price-sync-recipients'
             className='w-full max-w-sm'
             value={recipients}
-            onChange={(event) => setRecipients(event.target.value)}
+            onChange={(event) => {
+              setRecipients(event.target.value)
+              props.onDraft?.(!!event.target.value.trim())
+            }}
             disabled={saving || unavailable}
             placeholder='ops@example.com, billing@example.com'
           />

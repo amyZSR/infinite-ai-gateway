@@ -729,6 +729,7 @@ export type TaskPriceRow = Partial<TaskPricePlugin> & {
   managed?: boolean
   price_current?: boolean
   listed?: boolean
+  channel_enabled?: boolean
   inspect_only?: boolean
   branch_issues?: Record<string, string[]>
   review?: {
@@ -755,8 +756,26 @@ export type TaskPolicy = TaskPricePlugin & {
   evidence: string
   revision: number
 }
+export type TaskCategory = 'approval' | 'adaptation' | 'diagnostic' | 'managed'
+export type TaskDiagnostics = {
+  total: number
+  checked_at: number
+  rows: TaskPriceRow[]
+  batch?: string
+  stale?: boolean
+  config_revision?: string
+  counts?: Record<TaskCategory, number>
+}
+export type TaskTarget = {
+  source?: string
+  group?: string
+  kind?: TaskCategory
+  model?: string
+}
+
 export type PriceSyncReport = {
-  task_pricing?: { total: number; checked_at: number; rows: TaskPriceRow[] }
+  preview_supported?: boolean
+  task_pricing?: TaskDiagnostics
   checked_at: number
   upstream_checked_at: number
   enabled: boolean
@@ -777,6 +796,12 @@ export type PriceSyncReport = {
   last_command: {
     id: string
     action: PriceSyncAction
+    preview?: {
+      config_revision?: string
+      total: number
+      counts: Record<string, number>
+      changes: { kind: string; target: string; detail: string }[]
+    }
     done_at: number
     ok: boolean
     code?: string
@@ -787,7 +812,10 @@ export type PriceSyncReport = {
 
 // The report is written by the service: anything missing reads as empty. A
 // report from the service before upstreams were listed has one removal list.
-export function parsePriceSyncReport(raw: string): PriceSyncReport | null {
+export function parsePriceSyncReport(
+  raw: string,
+  revision?: string
+): PriceSyncReport | null {
   const value = parseJson(raw)
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return null
@@ -800,8 +828,14 @@ export function parsePriceSyncReport(raw: string): PriceSyncReport | null {
     items: list<PriceSyncRemoval['items'][number]>(removal.items),
   }))
   return {
+    preview_supported: report.preview_supported === true,
     task_pricing: report.task_pricing
       ? {
+          batch: report.task_pricing.batch,
+          stale:
+            report.task_pricing.stale ||
+            (!!revision && report.task_pricing.config_revision !== revision),
+          counts: report.task_pricing.counts,
           total: Number(report.task_pricing.total) || 0,
           checked_at: Number(report.task_pricing.checked_at) || 0,
           rows: list<TaskPriceRow>(report.task_pricing.rows).filter(
@@ -842,7 +876,12 @@ export function parsePriceSyncReport(raw: string): PriceSyncReport | null {
       params: alert.params ?? {},
     })),
     notify: report.notify ?? null,
-    last_command: report.last_command ?? null,
+    last_command:
+      report.last_command?.preview &&
+      revision &&
+      report.last_command.preview.config_revision !== revision
+        ? null
+        : (report.last_command ?? null),
     history: list<PriceSyncReport['history'][number]>(report.history).map(
       (entry) => ({ ...entry, params: entry.params ?? {} })
     ),
