@@ -67,6 +67,12 @@ func setupSecurityEnrollmentTest(t *testing.T) (*model.User, service.AuthIdentit
 		db, _ = newAuditTestDatabase(t, dialect, dsn)
 	}
 	logDB, _ := newAuditTestDatabase(t, dialect, dsn)
+	// Close the separate audit connection before TempDir cleanup on Windows.
+	t.Cleanup(func() {
+		if connection, err := logDB.DB(); err == nil {
+			_ = connection.Close()
+		}
+	})
 	db.Logger = logger.Default.LogMode(logger.Silent)
 	logDB.Logger = logger.Default.LogMode(logger.Silent)
 	versionQuery := "SELECT VERSION()"

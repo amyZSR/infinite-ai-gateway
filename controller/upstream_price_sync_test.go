@@ -78,6 +78,80 @@ func priceSyncRevision(t *testing.T) string {
 	return response.Data.Revision
 }
 
+// This is the dashboard's Continue path. Fetch methods and verify through
+// the HTTP handlers instead of issuing a proof directly in the fixture.
+func TestPriceSyncTaskApprovalVerification(t *testing.T) {
+	user, _ := setupAccessTokenAudit(t)
+	hash, err := common.Password2Hash("example-verification-only")
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Model(user).Updates(map[string]any{"role": common.RoleRootUser, "password": hash}).Error)
+	require.NoError(t, model.DB.AutoMigrate(&model.PriceSyncTaskPolicy{}))
+	encrypted := common.PasswordLoginEncryptionEnabled
+	common.PasswordLoginEncryptionEnabled = false
+	t.Cleanup(func() { common.PasswordLoginEncryptionEnabled = encrypted })
+
+	router := newAccessTokenTestRouter()
+	const path = "/api/option/price_sync/task_policy"
+	const scope = "price_sync.task.approve"
+	const discovery = "/api/verify/methods?scope=" + scope
+	router.PUT(path, middleware.RootAuth(), ApproveTaskPricePolicy)
+	identity, browser := createAccessTokenTestSession(t, user.Id, "example-review")
+	_, other := createAccessTokenTestSession(t, user.Id, "example-other")
+	policy := model.PriceSyncTaskPolicy{UpstreamID: "example", GroupName: "demo", ModelName: "example-video", Enabled: true}
+	policy.Scope = service.TaskScope(policy.UpstreamID, policy.GroupName, policy.ModelName)
+	require.NoError(t, model.SavePriceSyncTaskPolicy(policy))
+
+	methods := decodeSecurityEnrollmentResponse(t, accessTokenRequest(router, "GET", discovery, browser, "", ""))
+	require.True(t, methods.Success, methods.Message)
+	var options service.VerificationRequirements
+	require.NoError(t, common.Unmarshal(methods.Data, &options))
+	require.Equal(t, scope, options.Scope)
+	require.Len(t, options.Methods, 1)
+	require.Equal(t, "password", options.Methods[0].Method)
+	require.True(t, options.Methods[0].Available)
+
+	verify := func() string {
+		body := `{"scope":"price_sync.task.approve","method":"password","password":"example-verification-only"}`
+		result := decodeSecurityEnrollmentResponse(t, accessTokenRequest(router, "POST", "/api/verify", browser, "", body))
+		require.True(t, result.Success, result.Message)
+		var proof service.SecurityProof
+		require.NoError(t, common.Unmarshal(result.Data, &proof))
+		require.Equal(t, scope, proof.Scope)
+		require.NotEmpty(t, proof.ProofToken)
+		return proof.ProofToken
+	}
+	bad := accessTokenRequest(router, "POST", "/api/verify", browser, "", `{"scope":"price_sync.task.approve","method":"password","password":"invalid-example"}`)
+	require.False(t, decodeSecurityEnrollmentResponse(t, bad).Success)
+	require.NotContains(t, bad.Body.String(), "proof_token")
+
+	// A stale review must reach the pricing guard after proof validation
+	// without contacting any upstream or changing the saved policy.
+	const stale = `{"upstream_id":"example","group":"demo","model":"example-video","revision":1,"enabled":true,"batch":"expired","checked_at":1,"channel_id":7}`
+	const disable = `{"upstream_id":"example","group":"demo","model":"example-video","revision":1,"enabled":false}`
+	for _, token := range []string{"", issuePriceSyncTokenProof(t, identity)} {
+		require.Equal(t, http.StatusForbidden, accessTokenRequest(router, "PUT", path, browser, token, stale).Code)
+	}
+	first := verify()
+	review := accessTokenRequest(router, "PUT", path, browser, first, stale)
+	require.Equal(t, http.StatusConflict, review.Code, review.Body.String())
+	require.Contains(t, review.Body.String(), "TASK_POLICY_CHANGED")
+	require.Equal(t, http.StatusForbidden, accessTokenRequest(router, "PUT", path, browser, first, disable).Code)
+	proof := verify()
+	require.Equal(t, http.StatusForbidden, accessTokenRequest(router, "PUT", path, other, proof, disable).Code)
+	saved, err := model.GetPriceSyncTaskPolicy(policy.Scope)
+	require.NoError(t, err)
+	require.True(t, saved.Enabled)
+	result := decodeSecurityEnrollmentResponse(t, accessTokenRequest(router, "PUT", path, browser, proof, disable))
+	require.True(t, result.Success, result.Message)
+	saved, err = model.GetPriceSyncTaskPolicy(policy.Scope)
+	require.NoError(t, err)
+	require.False(t, saved.Enabled)
+	require.EqualValues(t, 2, saved.Revision)
+	require.Equal(t, http.StatusForbidden, accessTokenRequest(router, "PUT", path, browser, proof, disable).Code)
+	require.NoError(t, model.DB.Model(user).Update("role", common.RoleAdminUser).Error)
+	require.Equal(t, http.StatusForbidden, accessTokenRequest(router, "GET", discovery, browser, "", "").Code)
+}
+
 func TestPriceSyncTaskFromApprovalToPublication(t *testing.T) {
 	setupUpstreamPriceSyncTest(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.TaskPlugin{}, &model.PriceSyncTaskPolicy{}, &model.SystemTask{}, &model.Task{}))

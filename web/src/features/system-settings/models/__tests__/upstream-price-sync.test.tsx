@@ -206,6 +206,19 @@ beforeEach(() => {
     if (url === '/api/option/price_sync/task_policy') {
       return { data: { success: true, data: [] } }
     }
+    if (url === '/api/verify/methods') {
+      return {
+        data: {
+          success: true,
+          data: {
+            scope: 'price_sync.task.approve',
+            methods: [{ method: 'password', available: true }],
+            oauth_providers: [],
+            password_encryption_enabled: false,
+          },
+        },
+      }
+    }
     if (url === '/api/option/price_sync/credentials') {
       return {
         data: {
@@ -616,6 +629,125 @@ describe('Upstream price sync report', () => {
     )
     expect(submit).toBeEnabled()
     expect(request).not.toHaveBeenCalled()
+  })
+
+  it('verifies manual task approval before submitting the policy on Continue', async () => {
+    if (!REPORT) throw new Error('Missing fixture')
+    const scope = 'price_sync.task.approve'
+    const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+      if (url === '/api/option/price_sync/task_compare') {
+        const expr = 'tier("standard", u("seconds") * 0.1)'
+        return {
+          data: {
+            success: true,
+            data: {
+              upstream: [{ branch: '', expr }],
+              upstream_ratio: 1,
+              local_ratio: 1.3,
+              local_expr: expr,
+              plugin: 'example',
+              state: 'approval_required',
+            },
+          },
+        }
+      }
+      if (url !== '/api/verify') throw new Error(`Unexpected POST ${url}`)
+      return {
+        data: {
+          success: true,
+          data: {
+            proof_token: 'one-use-proof',
+            scope,
+            method: 'password',
+            expires_at: Math.floor(Date.now() / 1000) + 60,
+          },
+        },
+      }
+    })
+    const request = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true, data: { revision: 1 } } })
+    const user = renderPriceSync(SYNCED, {
+      ...REPORT,
+      task_pricing: {
+        checked_at: Math.floor(Date.now() / 1000),
+        batch: '0123456789abcdef',
+        total: 1,
+        rows: [
+          {
+            upstream_id: 'main',
+            group: 'demo',
+            model: 'example-video',
+            channel_id: 3,
+            state: 'approval_required',
+            plugin: 'example',
+            plugin_version: '1.0.0',
+            protocols: ['openai_video'],
+            sha256: 'b'.repeat(64),
+            contracts: { '': 'c'.repeat(64) },
+            price_current: true,
+            review: {
+              input: { channel_id: 3, rules: [{ branch: '' }] },
+              price_hash: 'd'.repeat(64),
+              version: 'v1',
+            },
+          },
+        ],
+      },
+    })
+
+    const approve = await screen.findByRole('button', { name: 'Approve' })
+    await waitFor(() => expect(approve).toBeEnabled())
+    await user.click(approve)
+    await user.type(
+      screen.getByLabelText('Settlement test reference'),
+      'sample-1'
+    )
+    await user.click(screen.getByRole('button', { name: 'Continue' }))
+    await user.type(
+      await screen.findByLabelText('Password', { selector: 'input' }),
+      'example-password'
+    )
+    expect(api.get).toHaveBeenCalledWith(
+      '/api/verify/methods',
+      expect.objectContaining({ params: { scope } })
+    )
+    expect(request).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: 'Verify' }))
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        '/api/option/price_sync/task_policy',
+        expect.objectContaining({
+          model: 'example-video',
+          channel_id: 3,
+          batch: '0123456789abcdef',
+          enabled: true,
+          evidence: 'sample-1',
+          bind: false,
+          install: false,
+        }),
+        expect.objectContaining({
+          headers: { 'X-Security-Proof': 'one-use-proof' },
+          singleUseAuthorization: true,
+        })
+      )
+    )
+    // Saving a policy also schedules a separate read-only pricing recheck.
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(2))
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      '/api/option/price_sync/task_policy',
+      '/api/option/',
+    ])
+    expect(request.mock.calls[1][1]).toMatchObject({
+      key: 'upstream_price_sync.command',
+      value: expect.stringContaining('"recheck_task"'),
+    })
+    expect(request.mock.calls[1][2]?.headers ?? {}).not.toHaveProperty(
+      'X-Security-Proof'
+    )
+    expect(
+      post.mock.calls.find(([url]) => url === '/api/verify')?.[1]
+    ).toMatchObject({ scope, method: 'password' })
   })
 
   it('limits selection to compatible routes and requires evidence for every model', async () => {
