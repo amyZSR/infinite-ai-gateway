@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -205,8 +206,11 @@ func RunTaskPollingOnce(ctx context.Context, report func(processed, total int)) 
 				nullTasks = append(nullTasks, task)
 				continue
 			}
-			taskM[upstreamID] = task
-			taskChannelM[task.ChannelId] = append(taskChannelM[task.ChannelId], upstreamID)
+			// Upstream IDs are scoped to a provider account. Use the local
+			// primary key until the adaptor has selected a channel and account.
+			localID := strconv.FormatInt(task.ID, 10)
+			taskM[localID] = task
+			taskChannelM[task.ChannelId] = append(taskChannelM[task.ChannelId], localID)
 		}
 		if len(nullTaskIds) > 0 {
 			summary.NullTasksFailed += len(nullTaskIds)
@@ -303,12 +307,7 @@ func updateBatchTasks(ctx context.Context, adaptor BatchTaskPollingAdaptor, chan
 	if baseURL == "" {
 		baseURL = constant.GetChannelBaseURL(ch.Type)
 	}
-	tasks := make([]*model.Task, 0, len(taskIds))
-	for _, upstreamID := range taskIds {
-		if task := taskM[upstreamID]; task != nil {
-			tasks = append(tasks, task)
-		}
-	}
+	tasks := channelPollTasks(channelId, taskIds, taskM)
 	// The channel type tells plugin adaptors whether the upstream is another
 	// New API gateway, the same signal submission derives from the request.
 	info := &relaycommon.RelayInfo{}
@@ -382,6 +381,9 @@ func pollTaskBatch(ctx context.Context, adaptor BatchTaskPollingAdaptor, channel
 		batch[task.GetUpstreamTaskID()] = task
 	}
 	for upstreamID, responseItem := range responseItems {
+		if responseItem == nil {
+			continue
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -393,7 +395,7 @@ func pollTaskBatch(ctx context.Context, adaptor BatchTaskPollingAdaptor, channel
 		snap := task.Snapshot()
 		httpClass := classifyPollHTTP(resp.StatusCode)
 		parsedStatus := model.TaskStatus(responseItem.TaskInfo.Status)
-		if parsedStatus == model.TaskStatusUnknown || parsedStatus == "" || !knownPollStatus(parsedStatus) {
+		if (responseItem.TaskInfo.TaskID != "" && responseItem.TaskInfo.TaskID != upstreamID) || parsedStatus == model.TaskStatusUnknown || parsedStatus == "" || !knownPollStatus(parsedStatus) {
 			if err := recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, resp.StatusCode, responseItem.TaskInfo.Reason); err != nil {
 				common.SysLog(common.LogText("UpdateSunoTask task error: %s", err.Error()))
 			}
@@ -411,20 +413,23 @@ func pollTaskBatch(ctx context.Context, adaptor BatchTaskPollingAdaptor, channel
 		if len(responseItem.TaskInfo.PluginState) > 0 {
 			task.PrivateData.PluginState = responseItem.TaskInfo.PluginState
 		}
-		task.Status = lo.If(parsedStatus != "", parsedStatus).Else(task.Status)
-		task.FailReason = lo.If(responseItem.TaskInfo.Reason != "", responseItem.TaskInfo.Reason).Else(task.FailReason)
+		task.Status = parsedStatus
+		// A provider may include a note even on success or progress.
+		if parsedStatus == model.TaskStatusFailure {
+			task.FailReason = responseItem.TaskInfo.Reason
+		} else {
+			task.FailReason = ""
+		}
 		task.SubmitTime = lo.If(responseItem.SubmitTime != 0, responseItem.SubmitTime).Else(task.SubmitTime)
 		task.StartTime = lo.If(responseItem.StartTime != 0, responseItem.StartTime).Else(task.StartTime)
 		task.FinishTime = lo.If(responseItem.FinishTime != 0, responseItem.FinishTime).Else(task.FinishTime)
 		if responseItem.TaskInfo.Progress != "" {
 			task.Progress = responseItem.TaskInfo.Progress
 		}
-		if responseItem.TaskInfo.Reason != "" || task.Status == model.TaskStatusFailure {
+		if task.Status == model.TaskStatusFailure {
 			logger.LogInfo(ctx, common.LogText("%s failed: %s", task.TaskID, task.FailReason))
-			task.Status = model.TaskStatusFailure
-			task.Progress = "100%"
 		}
-		if responseItem.TaskInfo.Status == model.TaskStatusSuccess {
+		if task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure {
 			task.Progress = "100%"
 		}
 		if responseItem.Data != nil {
@@ -723,6 +728,16 @@ func finalizeTerminalTask(ctx context.Context, adaptor TaskPollingAdaptor, task 
 		RefundTaskQuota(ctx, task, task.FailReason)
 	}
 	reportFinalTask(task)
+}
+
+func channelPollTasks(channelID int, ids []string, tasks map[string]*model.Task) []*model.Task {
+	selected := make([]*model.Task, 0, len(ids))
+	for _, id := range ids {
+		if task := tasks[id]; task != nil && task.ChannelId == channelID {
+			selected = append(selected, task)
+		}
+	}
+	return selected
 }
 
 // bulkFailedTasks are the tasks of upstream ids a bulk update failed.

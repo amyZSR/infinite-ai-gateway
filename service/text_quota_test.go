@@ -32,6 +32,11 @@ import (
 // The configured DSNs must point at isolated test databases. Each dialect runs
 // the real reservation, settlement and log paths with the same billing cases.
 func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
+	runBillingDatabaseMatrix(t, runFixedPriceAccountingCases)
+}
+
+func runBillingDatabaseMatrix(t *testing.T, cases func(*testing.T, *gorm.DB, *gorm.DB)) {
+	t.Helper()
 	for _, dialect := range []struct {
 		name   common.DatabaseType
 		env    string
@@ -89,7 +94,7 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 			var version string
 			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 			t.Logf("database: %s", version)
-			runFixedPriceAccountingCases(t, db, logDB)
+			cases(t, db, logDB)
 		})
 	}
 }

@@ -115,6 +115,7 @@ type RelayInfo struct {
 	InputAudioFormat   string
 	OutputAudioFormat  string
 	RealtimeTools      []dto.RealTimeTool
+	RealtimeQuota      int // Cumulative response estimates, excluding the opening reservation.
 	IsFirstRequest     bool
 	AudioUsage         bool
 	ReasoningEffort    string

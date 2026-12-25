@@ -45,7 +45,7 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 
 	logger.LogInfo(ctx, common.LogText("unfinished tasks found: %v", len(tasks)))
 	taskChannelM := make(map[int][]string)
-	taskM := make(map[string]*model.Midjourney)
+	byChannel := make(map[int]map[string]*model.Midjourney)
 	nullTaskIds := make([]int, 0)
 	for _, task := range tasks {
 		if task.MjId == "" {
@@ -53,7 +53,10 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 			nullTaskIds = append(nullTaskIds, task.Id)
 			continue
 		}
-		taskM[task.MjId] = task
+		if byChannel[task.ChannelId] == nil {
+			byChannel[task.ChannelId] = make(map[string]*model.Midjourney)
+		}
+		byChannel[task.ChannelId][task.MjId] = task
 		taskChannelM[task.ChannelId] = append(taskChannelM[task.ChannelId], task.MjId)
 	}
 	if len(nullTaskIds) > 0 {
@@ -87,10 +90,15 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 		if len(taskIds) == 0 {
 			continue
 		}
+		taskM := byChannel[channelId]
 		midjourneyChannel, err := model.CacheGetChannel(channelId)
 		if err != nil {
 			logger.LogError(ctx, common.LogText("CacheGetChannel: %v", err))
-			err := model.MjBulkUpdate(taskIds, map[string]any{
+			localIDs := make([]int, 0, len(taskM))
+			for _, task := range taskM {
+				localIDs = append(localIDs, task.Id)
+			}
+			err := model.MjBulkUpdateByTaskIds(localIDs, map[string]any{
 				"fail_reason": "Failed to get the channel information. Please contact the administrator",
 				"status":      "FAILURE",
 				"progress":    "100%",
@@ -157,9 +165,11 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 				continue
 			}
 
-			useTime := (time.Now().UnixNano() / int64(time.Millisecond)) - task.SubmitTime
-			// 如果时间超过一小时，且进度不是100%，则认为任务失败
-			if useTime > 3600000 && task.Progress != "100%" {
+			// Only pending work can time out. A late success is still final.
+			if responseItem.Status == "SUCCESS" {
+				responseItem.Progress = "100%"
+				responseItem.FailReason = ""
+			} else if responseItem.Status != "FAILURE" && time.Now().UnixMilli()-task.SubmitTime > time.Hour.Milliseconds() && task.Progress != "100%" {
 				responseItem.FailReason = "Upstream task timed out (over 1 hour)"
 				responseItem.Status = "FAILURE"
 			}
@@ -171,7 +181,9 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 			task.Progress = responseItem.Progress
 			task.PromptEn = responseItem.PromptEn
 			task.State = responseItem.State
-			task.SubmitTime = responseItem.SubmitTime
+			if responseItem.SubmitTime > 0 {
+				task.SubmitTime = responseItem.SubmitTime
+			}
 			task.StartTime = responseItem.StartTime
 			task.FinishTime = responseItem.FinishTime
 			task.ImageUrl = responseItem.ImageUrl
@@ -202,7 +214,7 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 			}
 
 			shouldReturnQuota := false
-			if (task.Progress != "100%" && responseItem.FailReason != "") || (task.Progress == "100%" && task.Status == "FAILURE") {
+			if task.Status == "FAILURE" {
 				logger.LogInfo(ctx, common.LogText("%s failed: %s", task.MjId, task.FailReason))
 				task.Progress = "100%"
 				if task.Quota != 0 {

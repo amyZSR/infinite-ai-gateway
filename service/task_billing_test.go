@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
@@ -879,6 +881,205 @@ func TestRefundMidjourneyQuotaUsesLegacyChannelFallbackWithoutTokenAdjustment(t 
 // RefundTaskQuota tests
 // ===========================================================================
 
+func TestRefundAccountingDatabaseMatrix(t *testing.T) {
+	runBillingDatabaseMatrix(t, func(t *testing.T, db, logs *gorm.DB) {
+		require.NoError(t, db.AutoMigrate(&model.Task{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}))
+		conn, err := db.DB()
+		require.NoError(t, err)
+		if db.Dialector.Name() != "sqlite" {
+			conn.SetMaxOpenConns(4)
+		}
+		const id = 895
+		seedUser(t, id, 10000)
+		seedToken(t, id, id, "example-refund", 7000)
+		seedChannel(t, id)
+		seedSubscription(t, id, id, 50000, 10000)
+		record := model.SubscriptionPreConsumeRecord{UserId: id, UserSubscriptionId: id, RequestId: "example-reservation", PreConsumed: 1000, Status: "consumed"}
+		require.NoError(t, db.Create(&record).Error)
+		t.Cleanup(func() {
+			require.NoError(t, logs.Where("user_id = ?", id).Delete(&model.Log{}).Error)
+			for _, row := range []any{&model.Task{}, &model.SubscriptionPreConsumeRecord{}, &model.UserSubscription{}} {
+				require.NoError(t, db.Unscoped().Where("user_id = ?", id).Delete(row).Error)
+			}
+			for _, row := range []any{&model.User{}, &model.Channel{}, &model.Token{}} {
+				require.NoError(t, db.Unscoped().Where("id = ?", id).Delete(row).Error)
+			}
+		})
+
+		// Simulate an outage after the subscription update and at each
+		// subsequent step of an asynchronous refund.
+		var blocked string
+		require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:refund_write", func(tx *gorm.DB) {
+			if blocked != "" && tx.Statement.Table == blocked {
+				tx.AddError(errors.New("simulated refund write failure"))
+			}
+		}))
+		blocked = "subscription_pre_consume_records"
+		require.Error(t, model.RefundSubscriptionPreConsume(record.RequestId))
+		assert.Equal(t, int64(10000), getSubscriptionUsed(t, id))
+		blocked = ""
+		start := make(chan struct{})
+		results := make(chan error, 2)
+		for range 2 {
+			go func() {
+				<-start
+				results <- model.RefundSubscriptionPreConsume(record.RequestId)
+			}()
+		}
+		close(start)
+		for range 2 {
+			assert.NoError(t, <-results)
+		}
+		assert.Equal(t, int64(9000), getSubscriptionUsed(t, id))
+		require.NoError(t, db.First(&record, record.Id).Error)
+		assert.Equal(t, "refunded", record.Status)
+
+		for _, source := range []string{BillingSourceWallet, BillingSourceSubscription} {
+			t.Run(source, func(t *testing.T) {
+				seedChargedAccounting(t, id, id, id, 3000, 1)
+				startWallet, startToken, startSub := getUserQuota(t, id), getTokenRemainQuota(t, id), getSubscriptionUsed(t, id)
+				task := makeTask(id, id, 3000, id, source, id)
+				task.TaskID = "example-" + source
+				task.Status = model.TaskStatusFailure
+				require.NoError(t, db.Create(task).Error)
+				count := func() int64 {
+					var n int64
+					require.NoError(t, logs.Model(&model.Log{}).Where("user_id = ? AND type = ?", id, model.LogTypeRefund).Count(&n).Error)
+					return n
+				}
+				initial := count()
+				for _, table := range []string{"tasks", "users", "tokens", "channels"} {
+					blocked = table
+					require.False(t, RefundTaskQuota(t.Context(), task, "failure"), table)
+					assert.Equal(t, 3000, task.Quota)
+					assert.Equal(t, 3000, getTaskQuota(t, task.ID))
+					assert.Equal(t, startWallet, getUserQuota(t, id))
+					assert.Equal(t, startToken, getTokenRemainQuota(t, id))
+					assert.Equal(t, startSub, getSubscriptionUsed(t, id))
+					assert.Equal(t, int64(3000), getChannelUsedQuota(t, id))
+					assert.Equal(t, initial, count())
+				}
+				blocked = ""
+				ready, done := make(chan struct{}), make(chan bool, 2)
+				for range 2 {
+					copy := *task
+					go func() {
+						<-ready
+						done <- RefundTaskQuota(t.Context(), &copy, "failure")
+					}()
+				}
+				close(ready)
+				for range 2 {
+					assert.True(t, <-done)
+				}
+				assert.True(t, RefundTaskQuota(t.Context(), task, "stale replay"))
+				if source == BillingSourceSubscription {
+					startSub -= 3000
+				} else {
+					startWallet += 3000
+				}
+				assert.Equal(t, startWallet, getUserQuota(t, id))
+				assert.Equal(t, startSub, getSubscriptionUsed(t, id))
+				assert.Equal(t, startToken+3000, getTokenRemainQuota(t, id))
+				assert.Zero(t, getTokenUsedQuota(t, id))
+				assert.Zero(t, getTaskQuota(t, task.ID))
+				used, requests := getUserUsageAccounting(t, id)
+				assert.Zero(t, used)
+				assert.Equal(t, 1, requests)
+				assert.Zero(t, getChannelUsedQuota(t, id))
+				assert.Equal(t, initial+1, count())
+
+				succeeded := makeTask(id, id, 1200, id, source, id)
+				succeeded.Status = model.TaskStatusSuccess
+				succeeded.TaskID = "example-adjust-" + source
+				require.NoError(t, db.Create(succeeded).Error)
+				seedChargedAccounting(t, id, id, id, 1200, 1)
+				stale := *succeeded
+				blocked = "tokens"
+				RecalculateTaskQuota(t.Context(), succeeded, 800, common.NewMessage("adjustment"))
+				assert.Equal(t, 1200, getTaskQuota(t, succeeded.ID))
+				assert.Equal(t, startWallet, getUserQuota(t, id))
+				assert.Equal(t, startSub, getSubscriptionUsed(t, id))
+				assert.Equal(t, initial+1, count())
+				blocked = ""
+				RecalculateTaskQuota(t.Context(), succeeded, 800, common.NewMessage("adjustment"))
+				RecalculateTaskQuota(t.Context(), &stale, 800, common.NewMessage("replay"))
+				assert.False(t, RefundTaskQuota(t.Context(), succeeded, "stale failure"))
+				assert.Equal(t, 800, getTaskQuota(t, succeeded.ID))
+				assert.Equal(t, 800, getTokenUsedQuota(t, id))
+				if source == BillingSourceSubscription {
+					startSub -= 400
+				} else {
+					startWallet += 400
+				}
+				assert.Equal(t, startWallet, getUserQuota(t, id))
+				assert.Equal(t, startSub, getSubscriptionUsed(t, id))
+				assert.Equal(t, initial+2, count())
+			})
+		}
+	})
+}
+
+func TestRealtimeBillingSingleSettlement(t *testing.T) {
+	oldRatios := ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldRatios)) })
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"example-realtime":1}`))
+	for _, tc := range []struct {
+		name    string
+		opening int
+		rounds  []int
+		trust   bool
+	}{
+		{"single", 500, []int{100}, false},
+		{"multiple", 50, []int{100, 0, 70}, false},
+		{"zero", 500, []int{0}, false},
+		{"disconnected", 500, nil, false},
+		{"trusted", 500, []int{100, 70}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			const id, balance = 886, 20000000
+			seedUser(t, id, balance)
+			seedToken(t, id, id, "example-realtime", balance)
+			seedChannel(t, id)
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("GET", "/v1/realtime", nil)
+			ctx.Set("token_quota", balance)
+			info := &relaycommon.RelayInfo{
+				UserId: id, TokenId: id, TokenKey: "example-realtime", UsingGroup: "default", UserGroup: "default",
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelId: id}, OriginModelName: "example-realtime",
+				ForcePreConsume: !tc.trust, StartTime: time.Now(), IsStream: true,
+				PriceData: types.PriceData{ModelRatio: 1, GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1}},
+			}
+			info.UserSetting.BillingPreference = "wallet_only"
+			require.Nil(t, PreConsumeBilling(ctx, tc.opening, info))
+			opening := info.Billing.GetPreConsumedQuota()
+			if tc.trust {
+				require.Zero(t, opening)
+			}
+			total := 0
+			usage := func(n int) *dto.RealtimeUsage {
+				return &dto.RealtimeUsage{TotalTokens: n, InputTokens: n, InputTokenDetails: dto.InputTokenDetails{TextTokens: n}}
+			}
+			for _, n := range tc.rounds {
+				amount, err := PreWssConsumeQuota(ctx, info, usage(n))
+				require.NoError(t, err)
+				assert.Equal(t, n, amount)
+				total += n
+				assert.Equal(t, balance-max(opening, total), getUserQuota(t, id))
+			}
+			PostWssConsumeQuota(ctx, info, info.OriginModelName, usage(total), nil)
+			assert.Equal(t, balance-total, getUserQuota(t, id))
+			assert.Equal(t, balance-total, getTokenRemainQuota(t, id))
+			assert.Equal(t, total, getTokenUsedQuota(t, id))
+			log := getLastLog(t)
+			require.NotNil(t, log)
+			assert.Equal(t, total, log.Quota)
+			assert.Equal(t, int64(total), getChannelUsedQuota(t, id))
+		})
+	}
+}
+
 func TestRefundTaskQuota_Wallet(t *testing.T) {
 	truncate(t)
 	ctx := context.Background()
@@ -1084,6 +1285,7 @@ func TestRecalculate_NegativeDelta(t *testing.T) {
 	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
 
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	require.NoError(t, model.DB.Create(task).Error)
 
 	RecalculateTaskQuota(ctx, task, actualQuota, common.NewMessage("adaptor adjustment"))
 
@@ -1183,6 +1385,7 @@ func TestRecalculate_Subscription_NegativeDelta(t *testing.T) {
 	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
 
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceSubscription, subID)
+	require.NoError(t, model.DB.Create(task).Error)
 
 	RecalculateTaskQuota(ctx, task, actualQuota, common.NewMessage("subscription over-charge"))
 
@@ -1494,6 +1697,8 @@ func TestSettle_NonPerCallBilling_AppliesAdaptorAdjustment(t *testing.T) {
 
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
 	// PerCallBilling defaults to false
+	task.Status = model.TaskStatusSuccess
+	require.NoError(t, model.DB.Create(task).Error)
 
 	adaptor := &mockAdaptor{adjustReturn: adaptorQuota}
 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess}
@@ -1505,6 +1710,7 @@ func TestSettle_NonPerCallBilling_AppliesAdaptorAdjustment(t *testing.T) {
 	assert.Equal(t, initQuota+(preConsumed-adaptorQuota), getUserQuota(t, userID))
 	assert.Equal(t, tokenRemain+(preConsumed-adaptorQuota), getTokenRemainQuota(t, tokenID))
 	assert.Equal(t, adaptorQuota, task.Quota)
+	assert.Equal(t, adaptorQuota, getTaskQuota(t, task.ID))
 
 	log := getLastLog(t)
 	require.NotNil(t, log)
@@ -1595,6 +1801,7 @@ func TestSettle_TieredSuccessStillRecomputes(t *testing.T) {
 		UsageFacts:       map[string]any{"seconds": float64(5), "clips": float64(2)},
 		EstimatedTier:    "base",
 	}
+	require.NoError(t, model.DB.Create(task).Error)
 
 	settled := settleTaskBillingOnComplete(
 		ctx,
@@ -1668,6 +1875,7 @@ func TestSettle_TieredUsageFactsMergeCompletionOverSubmission(t *testing.T) {
 				UsageFacts:       submissionFacts,
 				EstimatedTier:    "base",
 			}
+			require.NoError(t, model.DB.Create(task).Error)
 
 			settled := settleTaskBillingOnComplete(
 				context.Background(),
@@ -1717,6 +1925,7 @@ func TestSettle_TieredSnapshotWriteBackUsesSettledFactsAndMatchedTier(t *testing
 		UsageFacts:       map[string]any{"resolution": "720P", "seconds": float64(5)},
 		EstimatedTier:    "720P",
 	}
+	require.NoError(t, model.DB.Create(task).Error)
 
 	settled := settleTaskBillingOnComplete(
 		context.Background(),
@@ -1794,6 +2003,7 @@ func TestSettle_TokenRecalcFallsBackToCompletionTokens(t *testing.T) {
 			seedChannel(t, channelID)
 
 			task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+			require.NoError(t, model.DB.Create(task).Error)
 			settled := settleTaskBillingOnComplete(
 				context.Background(),
 				&mockAdaptor{},

@@ -453,6 +453,69 @@ func TestUpdateBatchTasksRefundsFailedTieredTask(t *testing.T) {
 	assert.Equal(t, map[string]any{"units": float64(5)}, facts)
 }
 
+type channelResultAdaptor struct{ batchPollingAdaptor }
+
+func (a *channelResultAdaptor) ParseBatchResult(tasks []*model.Task, _ *http.Response, _ []byte) (map[string]*BatchTaskResult, error) {
+	result := relaycommon.TaskInfo{TaskID: "shared", Status: model.TaskStatusSuccess, Reason: "processing completed"}
+	if a.initChannelMeta().ChannelId == 902 {
+		result.Status, result.Reason = model.TaskStatusFailure, "generation failed"
+	}
+	return map[string]*BatchTaskResult{"shared": {TaskInfo: result}}, nil
+}
+
+func TestRunTaskPollingOnceScopesSharedUpstreamIDAndHonorsStatus(t *testing.T) {
+	truncate(t)
+	previous, limit := GetTaskAdaptorFunc, constant.TaskQueryLimit
+	t.Cleanup(func() { GetTaskAdaptorFunc, constant.TaskQueryLimit = previous, limit })
+	constant.TaskQueryLimit = 20
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor { return &channelResultAdaptor{} }
+	seedUser(t, 1, 5000)
+	for _, id := range []int{901, 902} {
+		seedTaskPollingChannel(t, id, true)
+		key := "example-success"
+		if id == 902 {
+			key = "example-failure"
+		}
+		task := seedPollingTask(t, id, key, "shared")
+		require.NoError(t, model.DB.Model(task).Updates(map[string]any{"quota": id, "submit_time": time.Now().Unix()}).Error)
+	}
+	summary := RunTaskPollingOnce(t.Context(), nil)
+	require.Equal(t, 2, summary.UnfinishedTasks)
+	var tasks []model.Task
+	require.NoError(t, model.DB.Order("channel_id").Find(&tasks).Error)
+	require.Len(t, tasks, 2)
+	assert.EqualValues(t, model.TaskStatusSuccess, tasks[0].Status)
+	assert.Empty(t, tasks[0].FailReason)
+	assert.Equal(t, 901, tasks[0].Quota)
+	assert.EqualValues(t, model.TaskStatusFailure, tasks[1].Status)
+	assert.Equal(t, "generation failed", tasks[1].FailReason)
+	assert.Zero(t, tasks[1].Quota)
+	assert.Equal(t, 5902, getUserQuota(t, 1))
+	require.Equal(t, int64(1), countLogs(t))
+	assert.Equal(t, 902, getLastLog(t).ChannelId)
+}
+
+func TestUpdateBatchTasksProgressNoteKeepsReservation(t *testing.T) {
+	truncate(t)
+	seedTaskPollingChannel(t, 903, true)
+	seedUser(t, 1, 5000)
+	task := seedPollingTask(t, 903, "example-pending", "upstream")
+	task.Quota = 100
+	require.NoError(t, task.UpdateQuota())
+	adaptor := &batchPollingAdaptor{results: map[string]*BatchTaskResult{
+		"upstream": {TaskInfo: relaycommon.TaskInfo{Status: model.TaskStatusInProgress, Progress: "60%", Reason: "rendering"}},
+	}}
+	require.NoError(t, UpdateBatchTasks(t.Context(), adaptor, map[int][]string{903: {"upstream"}}, map[string]*model.Task{"upstream": task}))
+	var got model.Task
+	require.NoError(t, model.DB.First(&got, task.ID).Error)
+	assert.EqualValues(t, model.TaskStatusInProgress, got.Status)
+	assert.Equal(t, "60%", got.Progress)
+	assert.Empty(t, got.FailReason)
+	assert.Equal(t, 100, got.Quota)
+	assert.Equal(t, 5000, getUserQuota(t, 1))
+	assert.Zero(t, countLogs(t))
+}
+
 func TestUpdateBatchTasksRefundsFailedTaskWithoutUsageSettlement(t *testing.T) {
 	truncate(t)
 
