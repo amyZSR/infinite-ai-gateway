@@ -32,14 +32,15 @@ import (
 )
 
 type TaskSubmitResult struct {
-	VideoReceipt   *model.TaskVideoReceipt
-	UpstreamTaskID string
-	TaskData       []byte
-	ClientResponse any
-	Platform       constant.TaskPlatform
-	Quota          int
-	Immediate      *relaycommon.TaskInfo
-	PluginState    []byte
+	SettlementOrigin *model.TaskSettlementOrigin
+	VideoReceipt     *model.TaskVideoReceipt
+	UpstreamTaskID   string
+	TaskData         []byte
+	ClientResponse   any
+	Platform         constant.TaskPlatform
+	Quota            int
+	Immediate        *relaycommon.TaskInfo
+	PluginState      []byte
 	//PerCallPrice   types.PriceData
 }
 
@@ -438,14 +439,15 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	info.PriceData.Quota = finalQuota
 
 	return &TaskSubmitResult{
-		VideoReceipt:   service.NewTaskVideoReceipt(info, string(platform), resp.Header),
-		UpstreamTaskID: parsed.UpstreamTaskID,
-		TaskData:       parsed.TaskData,
-		ClientResponse: parsed.ClientResponse,
-		Platform:       platform,
-		Quota:          finalQuota,
-		Immediate:      parsed.Immediate,
-		PluginState:    parsed.PluginState,
+		SettlementOrigin: service.NewSettlementOrigin(info, pinnedPlugin.Plugin, resp.Header, c.Request.URL.Path, c.GetString(common.RequestIdKey)),
+		VideoReceipt:     service.NewTaskVideoReceipt(info, string(platform), resp.Header),
+		UpstreamTaskID:   parsed.UpstreamTaskID,
+		TaskData:         parsed.TaskData,
+		ClientResponse:   parsed.ClientResponse,
+		Platform:         platform,
+		Quota:            finalQuota,
+		Immediate:        parsed.Immediate,
+		PluginState:      parsed.PluginState,
 	}, nil
 }
 

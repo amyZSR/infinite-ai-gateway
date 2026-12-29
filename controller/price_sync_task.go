@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"math"
 	"net/http"
 	"slices"
@@ -20,9 +21,15 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
 )
 
 func taskFailure(c *gin.Context, status int, code string) {
+	if c.Request != nil && c.Request.Method == http.MethodPut && !c.GetBool("price_sync_internal") {
+		// Only controller-defined route, reason, and the server-generated
+		// request identifier. Request bodies can contain private references.
+		common.SysLog("task pricing rejected route=" + c.FullPath() + " code=" + code + " request=" + c.GetString(common.RequestIdKey))
+	}
 	c.JSON(status, gin.H{"success": false, "message": code, "code": code})
 }
 
@@ -45,15 +52,26 @@ func CompareTaskPrices(c *gin.Context) {
 	if _, ok := requireBrowserSession(c); !ok {
 		return
 	}
-	var key service.TaskComparisonKey
-	if common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 4096), &key) != nil || !key.Valid() {
+	var req struct {
+		service.TaskComparisonKey
+		Usage map[string]any `json:"usage"`
+	}
+	if common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 8192), &req) != nil || !req.Valid() {
 		taskFailure(c, http.StatusBadRequest, "INVALID_TASK_COMPARISON")
 		return
 	}
-	result, ok := service.CompareTaskPrices(c.Request.Context(), key)
+	result, ok := service.CompareTaskPrices(c.Request.Context(), req.TaskComparisonKey)
 	if !ok {
 		taskFailure(c, http.StatusConflict, "TASK_COMPARISON_UNAVAILABLE")
 		return
+	}
+	if result.LocalRatio != nil {
+		if target, ok := taskTargetRatio(req.UpstreamID, req.ChannelID, result.UpstreamRatio); ok {
+			result.TargetRatio = &target
+		}
+	}
+	if req.Usage != nil {
+		result.Example = result.Estimate(req.Usage)
 	}
 	common.ApiSuccess(c, result)
 }
@@ -140,6 +158,14 @@ func checkTaskBatch(items []taskBatchApproval) ([]model.PriceSyncTaskPolicy, boo
 	return policies, true
 }
 
+func taskPolicyWriteFailure(c *gin.Context, err error) {
+	if errors.Is(err, model.ErrModelPricingConflict) {
+		taskFailure(c, http.StatusConflict, "TASK_REVISION_CHANGED")
+		return
+	}
+	taskFailure(c, http.StatusServiceUnavailable, "TASK_POLICY_SAVE_FAILED")
+}
+
 func ApproveTaskPricePolicy(c *gin.Context) {
 	if _, ok := requireBrowserSession(c); !ok {
 		return
@@ -175,14 +201,18 @@ func ApproveTaskPricePolicy(c *gin.Context) {
 			requested = []model.PriceSyncTaskPolicy{req}
 			keys = []service.TaskComparisonKey{{UpstreamID: req.UpstreamID, Group: req.GroupName, Model: req.ModelName, ChannelID: body.ChannelID}}
 		}
-		if !currentTaskReport().matches(body.Batch, body.CheckedAt) {
-			taskFailure(c, 409, "TASK_POLICY_CHANGED")
+		if issue := currentTaskReport().approvalIssue(body.Batch, body.CheckedAt); issue != "" {
+			taskFailure(c, 409, issue)
 			return
 		}
-		var ok bool
-		inputs, ok = service.LiveTaskInputs(c.Request.Context(), keys)
-		if !ok {
-			taskFailure(c, 409, "TASK_POLICY_CHANGED")
+		var issue string
+		inputs, issue = service.LiveTaskInputs(c.Request.Context(), keys)
+		if issue != "" {
+			status := http.StatusConflict
+			if issue == "TASK_UPSTREAM_UNAVAILABLE" {
+				status = http.StatusBadGateway
+			}
+			taskFailure(c, status, issue)
 			return
 		}
 	}
@@ -190,15 +220,23 @@ func ApproveTaskPricePolicy(c *gin.Context) {
 	defer operation_setting.UpstreamPriceSyncConfigWrites.Unlock()
 	if len(inputs) > 0 {
 		report := currentTaskReport()
-		if !report.matches(body.Batch, body.CheckedAt) || !reviewMatchesReport(report, inputs, requested, body.Items != nil) {
-			taskFailure(c, 409, "TASK_POLICY_CHANGED")
+		if issue := report.approvalIssue(body.Batch, body.CheckedAt); issue != "" {
+			taskFailure(c, 409, issue)
+			return
+		}
+		if issue := taskReviewIssue(report, inputs, requested, body.Items != nil); issue != "" {
+			taskFailure(c, 409, issue)
 			return
 		}
 	}
 	if body.Items != nil {
 		policies, ok := checkTaskBatch(body.Items)
-		if !ok || model.CreatePriceSyncTaskPolicies(policies) != nil {
-			taskFailure(c, 409, "TASK_POLICY_CHANGED")
+		if !ok {
+			taskFailure(c, 409, "TASK_BATCH_INVALID")
+			return
+		}
+		if err := model.CreatePriceSyncTaskPolicies(policies); err != nil {
+			taskPolicyWriteFailure(c, err)
 			return
 		}
 		for _, policy := range policies {
@@ -208,9 +246,24 @@ func ApproveTaskPricePolicy(c *gin.Context) {
 		return
 	}
 	saved, err := model.GetPriceSyncTaskPolicy(req.Scope)
-	if err != nil || req.Revision != saved.Revision {
-		taskFailure(c, 409, "TASK_POLICY_CHANGED")
+	if err != nil {
+		taskFailure(c, 503, "TASK_SNAPSHOT_UNAVAILABLE")
 		return
+	}
+	if req.Revision != saved.Revision {
+		taskFailure(c, 409, "TASK_REVISION_CHANGED")
+		return
+	}
+	if req.Enabled && saved.GrantRevision > 0 {
+		grant, e := model.TaskGrant(req.Scope)
+		if e != nil {
+			taskFailure(c, 503, "TASK_SNAPSHOT_UNAVAILABLE")
+			return
+		}
+		if grant.Active(time.Now().Unix()) {
+			taskFailure(c, 409, "TASK_GRANT_ACTIVE")
+			return
+		}
 	}
 	if !req.Enabled {
 		if saved.Scope == "" {
@@ -238,8 +291,8 @@ func ApproveTaskPricePolicy(c *gin.Context) {
 			taskFailure(c, 503, "TASK_SNAPSHOT_UNAVAILABLE")
 			return
 		}
-		if !validSingleReview(service.CheckTaskPrice(inputs[0], snapshot.Entries[0]), req) {
-			taskFailure(c, 409, "TASK_POLICY_CHANGED")
+		if issue := singleReviewIssue(service.CheckTaskPrice(inputs[0], snapshot.Entries[0]), req); issue != "" {
+			taskFailure(c, 409, issue)
 			return
 		}
 		overrides, _ := snapshot.Entries[0].Configured[billing_setting.PluginBillingExprOption].(map[string]any)
@@ -250,7 +303,7 @@ func ApproveTaskPricePolicy(c *gin.Context) {
 		}
 	}
 	if err := model.SavePriceSyncTaskPolicy(req); err != nil {
-		taskFailure(c, 409, "TASK_POLICY_CHANGED")
+		taskPolicyWriteFailure(c, err)
 		return
 	}
 	recordManageAudit(c, "price_sync.task_policy", map[string]any{"scope": req.Scope, "enabled": req.Enabled, "plugin": req.Plugin, "version": req.Version})
@@ -266,7 +319,8 @@ func currentTaskRuntime(r service.TaskPriceResult) bool {
 
 func CheckTaskPrices(c *gin.Context) {
 	var req struct {
-		Items []service.TaskPriceInput `json:"items"`
+		GrantVersion int                      `json:"grant_version"`
+		Items        []service.TaskPriceInput `json:"items"`
 	}
 	if common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 1024*1024), &req) != nil || len(req.Items) == 0 || len(req.Items) > 12 {
 		taskFailure(c, 400, "INVALID_TASK_BATCH")
@@ -296,12 +350,16 @@ func CheckTaskPrices(c *gin.Context) {
 			r.PriceCurrent = false
 			r.State = "unknown"
 		}
+		if r.Policy.GrantRevision > 0 && (req.GrantVersion != 1 || !c.GetBool("price_sync_internal") || !taskGrantAllows(r)) {
+			r.State, r.Plan, r.Unsafe, r.PriceCurrent = "verification_required", "", false, false
+		}
 		results = append(results, r)
 	}
 	common.ApiSuccess(c, gin.H{"items": results})
 }
 
 type taskWriteRequest struct {
+	GrantVersion    int                    `json:"grant_version"`
 	Item            service.TaskPriceInput `json:"item"`
 	Plan            string                 `json:"plan"`
 	Stage           string                 `json:"stage"`
@@ -333,9 +391,24 @@ func taskWriteAllowed(item service.TaskPriceInput) bool {
 }
 
 func taskRatioAllowed(req taskWriteRequest, current float64) bool {
-	up, ok := service.TaskSource(req.Item.UpstreamID)
-	if !ok || req.UpstreamRatio <= 0 || req.TargetRatio <= 0 || current < req.TargetRatio {
-		return false
+	target, ok := taskTargetRatio(req.Item.UpstreamID, req.Item.ChannelID, req.UpstreamRatio)
+	return ok && current >= target && !math.IsInf(current, 0) && req.TargetRatio == target
+}
+
+// Match the worker's decimal multiplication and upward rounding exactly.
+func taskTargetRatio(id string, channel int, cost float64) (float64, bool) {
+	markup, limit, ok := taskMarkup(id, channel)
+	if !ok || !(cost > 0) || math.IsInf(cost, 0) {
+		return 0, false
+	}
+	target, _ := decimal.NewFromFloat(cost).Mul(decimal.NewFromFloat(markup)).RoundCeil(4).Float64()
+	return target, target > 0 && !math.IsInf(target, 0) && (limit == 0 || target <= limit)
+}
+
+func taskMarkup(id string, channel int) (float64, float64, bool) {
+	up, ok := service.TaskSource(id)
+	if !ok {
+		return 0, 0, false
 	}
 	common.OptionMapRWMutex.RLock()
 	markup, _ := strconv.ParseFloat(common.OptionMap[operation_setting.UpstreamPriceSyncDefaultMarkupOptionKey], 64)
@@ -345,7 +418,7 @@ func taskRatioAllowed(req taskWriteRequest, current float64) bool {
 		markup = 1.3
 	}
 	for _, b := range operation_setting.UpstreamPriceSyncChannels() {
-		if b.ChannelID != req.Item.ChannelID {
+		if b.ChannelID != channel {
 			continue
 		}
 		if b.Markup > 0 {
@@ -362,13 +435,10 @@ func taskRatioAllowed(req taskWriteRequest, current float64) bool {
 	if up.MaxRatio != nil {
 		limit = *up.MaxRatio
 	}
-	// The service rounds upwards to 4 decimals. Allow only floating-point noise.
-	delta := req.TargetRatio - req.UpstreamRatio*markup
-	return markup >= 1 && markup <= operation_setting.UpstreamPriceSyncMaxMarkup && delta >= -1e-10 && delta < 0.0001+1e-10 &&
-		math.Abs(req.TargetRatio*10000-math.Round(req.TargetRatio*10000)) < 1e-7 && (limit == 0 || req.TargetRatio <= limit)
+	return markup, limit, markup >= 1 && markup <= operation_setting.UpstreamPriceSyncMaxMarkup && limit >= 0
 }
 
-func checkedTaskWrite(c *gin.Context, prepare bool) (service.TaskPriceResult, bool) {
+func (checks grantChecks) checkedTaskWrite(c *gin.Context, prepare bool) (service.TaskPriceResult, bool) {
 	var req taskWriteRequest
 	var zero service.TaskPriceResult
 	if !middleware.PriceSyncWriteLocked(c) || common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 100*1024), &req) != nil ||
@@ -382,7 +452,7 @@ func checkedTaskWrite(c *gin.Context, prepare bool) (service.TaskPriceResult, bo
 		return zero, false
 	}
 	r := service.CheckTaskPrice(req.Item, snapshot.Entries[0])
-	if !r.Managed || r.State != req.Stage || r.Plan == "" || r.Plan != req.Plan || req.ExpectedVersion != r.Version {
+	if r.Policy.GrantRevision > 0 && (req.GrantVersion != 1 || !c.GetBool("price_sync_internal") || !taskGrantAllows(r)) || !r.Managed || r.State != req.Stage || r.Plan == "" || r.Plan != req.Plan || req.ExpectedVersion != r.Version {
 		taskFailure(c, 409, "TASK_PLAN_CHANGED")
 		return zero, false
 	}
@@ -396,6 +466,11 @@ func checkedTaskWrite(c *gin.Context, prepare bool) (service.TaskPriceResult, bo
 			taskFailure(c, 409, "TASK_RATIO_PENDING")
 			return zero, false
 		}
+	}
+	if r.Policy.GrantRevision > 0 && (!checks.confirmWrite(c.Request.Context(), r, req.UpstreamRatio) ||
+		c.GetHeader(operation_setting.UpstreamPriceSyncConfigRevisionHeader) != taskSettingsRevision()) {
+		taskFailure(c, 409, "TASK_PLAN_CHANGED")
+		return zero, false
 	}
 	return r, true
 }
@@ -448,7 +523,7 @@ func canEnableTaskChannel(id int) bool {
 		}
 		up, ok := service.TaskSource(p.UpstreamID)
 		input := service.TaskPriceInput{ChannelID: id, UpstreamID: p.UpstreamID, Group: p.GroupName, Model: p.ModelName}
-		if !ok || !p.Enabled || p.RequiresReview() || (p.BoundChannel != 0 && p.BoundChannel != id) ||
+		if p.GrantRevision > 0 || !ok || !p.Enabled || p.RequiresReview() || (p.BoundChannel != 0 && p.BoundChannel != id) ||
 			ch.Type != constant.ChannelTypeNewAPI || !taskWriteAllowed(input) || !service.TaskChannelMatches(input, up, ch) ||
 			p.AddressHash != service.TaskDigest(up.BaseURL) || !bound.BindsTaskPlugin(p.Plugin) || !taskRuntimeMatches(p) {
 			return false
@@ -462,7 +537,11 @@ func canEnableTaskChannel(id int) bool {
 }
 
 func ApplyTaskPrice(c *gin.Context) {
-	r, ok := checkedTaskWrite(c, false)
+	liveGrantChecks().applyTaskPrice(c)
+}
+
+func (checks grantChecks) applyTaskPrice(c *gin.Context) {
+	r, ok := checks.checkedTaskWrite(c, false)
 	if !ok {
 		return
 	}
@@ -497,7 +576,7 @@ func taskSettingsRevision() string {
 }
 
 func PrepareTaskPlugin(c *gin.Context) {
-	r, ok := checkedTaskWrite(c, true)
+	r, ok := liveGrantChecks().checkedTaskWrite(c, true)
 	if !ok {
 		return
 	}
@@ -539,8 +618,25 @@ func runPriceSyncInstall(p model.PriceSyncTaskPolicy, rule service.TaskRule, ite
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
+	if p.GrantRevision > 0 {
+		grant, e := model.TaskGrant(p.Scope)
+		if e != nil || !grant.Active(time.Now().Unix()) || grant.Revision != p.GrantRevision || grant.Decision != "approved" || !grant.Install {
+			status = "approval_changed"
+			return
+		}
+		if grant.Source == "official" {
+			candidate, state := service.TaskCatalogCandidate(ctx, p.ModelName, service.TaskPackageCandidate{Protocol: p.Protocol})
+			if state != "candidate" || candidate.Plugin != p.Plugin || candidate.Digest != p.Digest || candidate.Version != p.Version || candidate.Protocol != p.Protocol {
+				status = "download_or_validation_failed"
+				return
+			}
+		} else if grant.Source != "builtin" {
+			status = "route_conflict"
+			return
+		}
+	}
 	plugin, err := service.DownloadTaskRelease(ctx, p, rule)
-	if err != nil {
+	if err != nil || p.GrantRevision > 0 && !service.ReplayTaskPackage(ctx, p, rule, []byte(plugin.Source)) {
 		status = "download_or_validation_failed"
 		return
 	}
@@ -556,7 +652,7 @@ func runPriceSyncInstall(p model.PriceSyncTaskPolicy, rule service.TaskRule, ite
 		return
 	}
 	before := service.CheckTaskPrice(item, snapshot.Entries[0])
-	if before.State != "prepare" || before.Policy.Revision != p.Revision || before.Policy.Scope != p.Scope {
+	if before.Policy.GrantRevision > 0 && !taskGrantAllows(before) || before.State != "prepare" || before.Policy.Revision != p.Revision || before.Policy.Scope != p.Scope {
 		status = "approval_changed"
 		return
 	}
@@ -585,9 +681,14 @@ func runPriceSyncInstall(p model.PriceSyncTaskPolicy, rule service.TaskRule, ite
 	}
 }
 
+// Automatic grants need the same live comparison without exposing a manual approval error.
 func reviewMatchesReport(report taskReportHeader, inputs []service.TaskPriceInput, policies []model.PriceSyncTaskPolicy, batch bool) bool {
+	return taskReviewIssue(report, inputs, policies, batch) == ""
+}
+
+func taskReviewIssue(report taskReportHeader, inputs []service.TaskPriceInput, policies []model.PriceSyncTaskPolicy, batch bool) string {
 	if len(inputs) == 0 || len(inputs) != len(policies) {
-		return false
+		return "TASK_BATCH_INVALID"
 	}
 	type diagnostic struct {
 		service.TaskComparisonKey
@@ -601,70 +702,94 @@ func reviewMatchesReport(report taskReportHeader, inputs []service.TaskPriceInpu
 	for _, raw := range report.Rows {
 		var row diagnostic
 		if common.Unmarshal(raw, &row) != nil {
-			return false
+			return "TASK_REPORT_EXPIRED"
 		}
 		if _, duplicate := rows[row.TaskComparisonKey]; duplicate {
-			return false
+			return "TASK_REPORT_EXPIRED"
 		}
 		rows[row.TaskComparisonKey] = row
 	}
 	for i, input := range inputs {
 		p := policies[i]
 		row, ok := rows[service.TaskComparisonKey{UpstreamID: p.UpstreamID, Group: p.GroupName, ChannelID: input.ChannelID, Model: p.ModelName}]
-		if !ok || row.InspectOnly || row.Contracts[p.Branch] == "" || row.Contracts[p.Branch] != p.Contract ||
+		if !ok || row.InspectOnly {
+			return "TASK_CHANNEL_CHANGED"
+		}
+		if row.Contracts[p.Branch] == "" || row.Contracts[p.Branch] != p.Contract ||
 			len(row.Hashes) != len(input.Rules) || (batch && (row.State != "approval_required" || !row.PriceCurrent || len(input.Rules) != 1)) {
-			return false
+			return "TASK_RULE_CHANGED"
 		}
 		for _, rule := range input.Rules {
 			if row.Hashes[rule.Branch] != service.TaskDigest(rule.Expr) {
-				return false
+				return "TASK_RULE_CHANGED"
 			}
 		}
 		if batch {
 			snap, err := model.GetModelPricingSnapshot([]string{input.Model})
 			if err != nil || len(snap.Entries) != 1 {
-				return false
+				return "TASK_SNAPSHOT_UNAVAILABLE"
 			}
 			current := service.CheckTaskPrice(input, snap.Entries[0])
 			if current.State != "approval_required" || !current.PriceCurrent || current.Contracts[p.Branch] != p.Contract || current.Branch != p.Branch {
-				return false
+				return "TASK_BATCH_INVALID"
 			}
 		}
 	}
-	return true
+	return ""
 }
 
-func validSingleReview(r service.TaskPriceResult, p model.PriceSyncTaskPolicy) bool {
-	if r.Contracts[p.Branch] == "" || r.Contracts[p.Branch] != p.Contract || len(r.BranchIssues[p.Branch]) > 0 || r.Input.InspectOnly {
-		return false
+func singleReviewIssue(r service.TaskPriceResult, p model.PriceSyncTaskPolicy) string {
+	if r.Input.InspectOnly || r.Input.ChannelID == 0 && !p.Bind {
+		return "TASK_CHANNEL_CHANGED"
 	}
-	if r.Input.ChannelID == 0 && !p.Bind {
-		return false
+	if r.Contracts[p.Branch] == "" || r.Contracts[p.Branch] != p.Contract || len(r.BranchIssues[p.Branch]) > 0 {
+		return "TASK_RULE_CHANGED"
 	}
 	switch r.State {
 	case "approval_required":
-		if r.Channel != nil && (!r.PriceCurrent || !currentTaskRuntime(r)) {
-			return false
+		if r.Channel != nil {
+			if !r.PriceCurrent {
+				return "TASK_RULE_CHANGED"
+			}
+			if !currentTaskRuntime(r) {
+				return "TASK_PLUGIN_CHANGED"
+			}
 		}
 	case "binding_required":
 		if !p.Bind {
-			return false
+			return "TASK_CHANNEL_CHANGED"
 		}
 	case "plugin_missing":
-		return p.Install && p.Bind
+		if !p.Bind {
+			return "TASK_CHANNEL_CHANGED"
+		}
+		if !p.Install {
+			return "TASK_PLUGIN_CHANGED"
+		}
+		return ""
 	case "branch_ambiguous":
-		if len(r.Input.Rules) < 2 || len(r.BranchIssues[p.Branch]) != 0 {
-			return false
+		if len(r.Input.Rules) < 2 {
+			return "TASK_RULE_CHANGED"
 		}
 	case "verification_required", "stopped", "synced", "candidate", "publish", "price", "prepare":
 		if !r.Managed {
-			return false
+			return "TASK_REVISION_CHANGED"
 		}
 		if r.SHA256 == "" {
-			return r.Policy.Plugin == p.Plugin && r.Policy.Version == p.Version && r.Policy.Digest == p.Digest && r.Policy.Protocol == p.Protocol
+			if r.Policy.Plugin != p.Plugin || r.Policy.Version != p.Version || r.Policy.Digest != p.Digest || r.Policy.Protocol != p.Protocol {
+				return "TASK_PLUGIN_CHANGED"
+			}
+			return ""
 		}
+	case "route_conflict", "protocol_mismatch", "usage_mismatch", "binding_limit":
+		return "TASK_PLUGIN_CHANGED"
+	case "invalid_rule", "price_conflict":
+		return "TASK_RULE_CHANGED"
 	default:
-		return false
+		return "TASK_REPORT_CHANGED"
 	}
-	return r.Plugin == p.Plugin && r.PluginVersion == p.Version && r.SHA256 == p.Digest && slices.Contains(r.Protocols, p.Protocol)
+	if r.Plugin != p.Plugin || r.PluginVersion != p.Version || r.SHA256 != p.Digest || !slices.Contains(r.Protocols, p.Protocol) {
+		return "TASK_PLUGIN_CHANGED"
+	}
+	return ""
 }

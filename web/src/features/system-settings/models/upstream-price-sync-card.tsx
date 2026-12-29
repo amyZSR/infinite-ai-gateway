@@ -59,6 +59,7 @@ import {
   splitGroups,
   type PriceSyncSettings,
 } from './lib/upstream-price-sync'
+import { TaskAutomation } from './task-automation'
 import { TaskPricePanel, TaskRecommendations } from './task-price-panel'
 import { UpstreamPriceSyncAdmission } from './upstream-price-sync-admission'
 import { UpstreamPriceSyncNotify } from './upstream-price-sync-notify'
@@ -444,24 +445,41 @@ export function UpstreamPriceSyncCard(props: UpstreamPriceSyncCardProps) {
         </TabsList>
         <TabsContent value='tasks' className='min-w-0'>
           <TaskPricePanel
-            key={JSON.stringify([
-              task?.batch,
-              task?.checked_at,
-              target,
-              source,
-              task?.stale,
-            ])}
+            key={JSON.stringify([target, source])}
+            lastCommand={commands.lastCommand}
+            onRecheck={async () =>
+              (await commands.send.mutateAsync({ action: 'recheck_task' })).id
+            }
+            checking={commands.busy}
             source={source}
             sources={settings.upstreams}
             rows={rows}
             snapshot={task}
             target={target}
             readOnly={!!outdated || incomplete || commands.busy || !task}
+            followDisabled={
+              dirty || !settings.enabled || settings.locked || !task?.batch
+            }
             onSettings={() => go('settings')}
             onRefresh={() => commands.send.mutate({ action: 'recheck_task' })}
           />
         </TabsContent>
-        <TabsContent value='recommend' className='min-w-0'>
+        <TabsContent value='recommend' className='min-w-0 space-y-4'>
+          <TaskAutomation
+            key={JSON.stringify([source, task?.batch])}
+            source={source}
+            rows={scope}
+            snapshot={task}
+            readOnly={
+              !!outdated ||
+              incomplete ||
+              commands.busy ||
+              !task?.batch ||
+              dirty ||
+              !settings.enabled ||
+              settings.locked
+            }
+          />
           <TaskRecommendations key={source} rows={scope} onTasks={tasks} />
         </TabsContent>
         <TabsContent value='history' className='min-w-0 space-y-4'>

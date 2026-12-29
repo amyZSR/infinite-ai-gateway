@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	commonRelay "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"gorm.io/gorm"
 )
 
 type TaskStatus string
@@ -22,7 +23,7 @@ func (t TaskStatus) ToVideoStatus() string {
 	switch t {
 	case TaskStatusNotStart, TaskStatusQueued, TaskStatusSubmitted:
 		status = dto.VideoStatusQueued
-	case TaskStatusInProgress:
+	case TaskStatusInProgress, TaskStatusReconciling:
 		status = dto.VideoStatusInProgress
 	case TaskStatusSuccess:
 		status = dto.VideoStatusCompleted
@@ -35,13 +36,14 @@ func (t TaskStatus) ToVideoStatus() string {
 }
 
 const (
-	TaskStatusNotStart   TaskStatus = "NOT_START"
-	TaskStatusSubmitted             = "SUBMITTED"
-	TaskStatusQueued                = "QUEUED"
-	TaskStatusInProgress            = "IN_PROGRESS"
-	TaskStatusFailure               = "FAILURE"
-	TaskStatusSuccess               = "SUCCESS"
-	TaskStatusUnknown               = "UNKNOWN"
+	TaskStatusNotStart    TaskStatus = "NOT_START"
+	TaskStatusSubmitted              = "SUBMITTED"
+	TaskStatusQueued                 = "QUEUED"
+	TaskStatusInProgress             = "IN_PROGRESS"
+	TaskStatusReconciling            = "RECONCILING"
+	TaskStatusFailure                = "FAILURE"
+	TaskStatusSuccess                = "SUCCESS"
+	TaskStatusUnknown                = "UNKNOWN"
 )
 
 // TaskRefundLegacyCutoff separates tasks created before timeout refunds were
@@ -118,11 +120,26 @@ type TaskVideoReceipt struct {
 	Resolution  string `json:"resolution,omitempty"`
 }
 
+// TaskSettlementOrigin records identity only. It is never returned by the task API.
+type TaskSettlementOrigin struct {
+	ImmediateImage  bool   `json:"immediate_image,omitempty"`
+	Unlisted        bool   `json:"unlisted,omitempty"`
+	FinalHash       string `json:"final_hash,omitempty"`
+	ChannelHash     string `json:"channel_hash"`
+	PluginHash      string `json:"plugin_hash"`
+	UpstreamRequest string `json:"upstream_request"`
+	LocalRequest    string `json:"local_request"`
+	Path            string `json:"path"`
+	Protocol        string `json:"protocol"`
+	BindingHash     string `json:"binding_hash"`
+}
+
 type TaskPrivateData struct {
-	VideoReceipt   *TaskVideoReceipt `json:"video_receipt,omitempty"`
-	Key            string            `json:"key,omitempty"`
-	UpstreamTaskID string            `json:"upstream_task_id,omitempty"` // 上游真实 task ID
-	ResultURL      string            `json:"result_url,omitempty"`       // 任务成功后的结果 URL（视频地址等）
+	SettlementOrigin *TaskSettlementOrigin `json:"settlement_origin,omitempty"`
+	VideoReceipt     *TaskVideoReceipt     `json:"video_receipt,omitempty"`
+	Key              string                `json:"key,omitempty"`
+	UpstreamTaskID   string                `json:"upstream_task_id,omitempty"` // 上游真实 task ID
+	ResultURL        string                `json:"result_url,omitempty"`       // 任务成功后的结果 URL（视频地址等）
 	// Execution records safe, immutable request provenance. It lives next to
 	// other private task state so public task DTOs cannot expose it by accident.
 	Execution *TaskExecutionSnapshot `json:"execution,omitempty"`
@@ -140,6 +157,8 @@ type TaskPrivateData struct {
 	// PluginState is plugin-owned cross-round data. Unlike Task.Data it is
 	// only replaced when a hook explicitly returns state.
 	PluginState json.RawMessage `json:"plugin_state,omitempty"`
+	// RequireTerminal prevents a failed status query from releasing a held debit.
+	RequireTerminal bool `json:"require_terminal,omitempty"`
 	// PollFailures counts consecutive unrecognized or transient poll outcomes.
 	PollFailures int `json:"poll_failures,omitempty"`
 	// ResultDiscarded marks an immediate result delivered inline by openai_image
@@ -255,7 +274,7 @@ func (p TaskPrivateData) Value() (driver.Value, error) {
 		p.Execution == nil && p.BillingSource == "" && p.SubscriptionId == 0 &&
 		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil &&
 		!p.ResponsesBackground && len(p.PluginState) == 0 && p.PollFailures == 0 &&
-		!p.ResultDiscarded && p.RequestPlugins == nil && p.VideoReceipt == nil {
+		!p.RequireTerminal && !p.ResultDiscarded && p.RequestPlugins == nil && p.VideoReceipt == nil && p.SettlementOrigin == nil {
 		return nil, nil
 	}
 	// 同 Properties.Value:string 避免 PG simple protocol 的 bytea 编码。
@@ -283,6 +302,7 @@ func InitTask(platform constant.TaskPlatform, relayInfo *commonRelay.RelayInfo) 
 	properties := Properties{}
 	privateData := TaskPrivateData{}
 	if relayInfo != nil && relayInfo.ChannelMeta != nil {
+		privateData.RequireTerminal = relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeNewAPI
 		// A New API channel may rotate between several gateway tokens, so the
 		// task keeps the key that submitted it and polls with the same identity.
 		if relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeGemini ||
@@ -411,7 +431,7 @@ func TaskGetAllTasks(startIdx int, num int, queryParams SyncTaskQueryParams) []*
 
 func GetTimedOutUnfinishedTasks(cutoffUnix int64, limit int) []*Task {
 	var tasks []*Task
-	err := DB.Where("status NOT IN ?", []string{TaskStatusFailure, TaskStatusSuccess}).
+	err := DB.Where("status NOT IN ?", []string{TaskStatusFailure, TaskStatusSuccess, TaskStatusReconciling}).
 		Where("submit_time < ?", cutoffUnix).
 		Order("submit_time").
 		Limit(limit).
@@ -422,11 +442,18 @@ func GetTimedOutUnfinishedTasks(cutoffUnix int64, limit int) []*Task {
 	return tasks
 }
 
+const taskReviewRetrySeconds = 300
+
+func dueSyncTasks() *gorm.DB {
+	return DB.Model(&Task{}).Where("status NOT IN ?", []string{TaskStatusFailure, TaskStatusSuccess}).
+		Where("(status <> ? OR updated_at <= ?)", TaskStatusReconciling, time.Now().Unix()-taskReviewRetrySeconds)
+}
+
 func GetAllUnFinishSyncTasks(limit int) []*Task {
 	var tasks []*Task
 	var err error
 	// Upstream progress can reach 100% before the task enters a terminal state.
-	err = DB.Where("status != ?", TaskStatusFailure).Where("status != ?", TaskStatusSuccess).Limit(limit).Order("id").Find(&tasks).Error
+	err = dueSyncTasks().Limit(limit).Order("id").Find(&tasks).Error
 	if err != nil {
 		return nil
 	}
@@ -439,11 +466,7 @@ func GetAllUnFinishSyncTasks(limit int) []*Task {
 // the scheduler skips creating a row entirely.
 func HasUnfinishedSyncTasks() bool {
 	var id int64
-	err := DB.Model(&Task{}).
-		Where("status != ?", TaskStatusFailure).
-		Where("status != ?", TaskStatusSuccess).
-		Limit(1).
-		Pluck("id", &id).Error
+	err := dueSyncTasks().Limit(1).Pluck("id", &id).Error
 	return err == nil && id != 0
 }
 

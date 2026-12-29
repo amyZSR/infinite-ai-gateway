@@ -758,6 +758,7 @@ export type TaskPolicy = TaskPricePlugin & {
 }
 export type TaskCategory = 'approval' | 'adaptation' | 'diagnostic' | 'managed'
 export type TaskDiagnostics = {
+  follow_version?: number
   total: number
   checked_at: number
   rows: TaskPriceRow[]
@@ -831,6 +832,7 @@ export function parsePriceSyncReport(
     preview_supported: report.preview_supported === true,
     task_pricing: report.task_pricing
       ? {
+          follow_version: report.task_pricing.follow_version,
           batch: report.task_pricing.batch,
           stale:
             report.task_pricing.stale ||

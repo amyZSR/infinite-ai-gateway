@@ -332,6 +332,9 @@ func UpdateOption(key string, value string) error {
 	if err := validateOptionValue(key, value); err != nil {
 		return err
 	}
+	if key == operation_setting.UpstreamPriceSyncCommandOptionKey {
+		return savePriceSyncCommand(value)
+	}
 	// Save to database first
 	option := Option{
 		Key: key,
@@ -354,6 +357,12 @@ func UpdateOption(key string, value string) error {
 // is touched — safe for callers that must commit a set of related options
 // atomically (e.g. payment gateway binding).
 func UpdateOptionsBulk(values map[string]string) error {
+	if command, ok := values[operation_setting.UpstreamPriceSyncCommandOptionKey]; ok {
+		if len(values) != 1 {
+			return common.NewMessage("Invalid price sync request")
+		}
+		return UpdateOption(operation_setting.UpstreamPriceSyncCommandOptionKey, command)
+	}
 	if len(values) == 0 {
 		return nil
 	}

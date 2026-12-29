@@ -607,6 +607,7 @@ describe('Upstream price sync report', () => {
 
   it('requires settlement evidence even for a built-in adapter', async () => {
     const request = vi.spyOn(api, 'put')
+    mockReviewPost()
     const user = renderTaskReport()
 
     expect(await screen.findByText('example-video')).toBeInTheDocument()
@@ -631,8 +632,7 @@ describe('Upstream price sync report', () => {
     expect(request).not.toHaveBeenCalled()
   })
 
-  it('verifies manual task approval before submitting the policy on Continue', async () => {
-    if (!REPORT) throw new Error('Missing fixture')
+  function mockReviewPost() {
     const scope = 'price_sync.task.approve'
     const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
       if (url === '/api/option/price_sync/task_compare') {
@@ -664,6 +664,13 @@ describe('Upstream price sync report', () => {
         },
       }
     })
+    return post
+  }
+
+  it('verifies manual task approval before submitting the policy on Continue', async () => {
+    if (!REPORT) throw new Error('Missing fixture')
+    const scope = 'price_sync.task.approve'
+    const post = mockReviewPost()
     const request = vi
       .spyOn(api, 'put')
       .mockResolvedValue({ data: { success: true, data: { revision: 1 } } })
@@ -749,6 +756,434 @@ describe('Upstream price sync report', () => {
       post.mock.calls.find(([url]) => url === '/api/verify')?.[1]
     ).toMatchObject({ scope, method: 'password' })
   })
+
+  async function openApprovalDraft() {
+    if (!REPORT) throw new Error('Missing fixture')
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    })
+    const user = userEvent.setup()
+    const initial: PriceSyncReport = {
+      ...REPORT,
+      task_pricing: {
+        checked_at: Math.floor(Date.now() / 1000) - 10,
+        batch: '0123456789abcdef',
+        total: 1,
+        rows: [
+          {
+            upstream_id: 'main',
+            group: 'demo',
+            model: 'example-video',
+            channel_id: 3,
+            state: 'approval_required',
+            plugin: 'example',
+            plugin_version: '1.0.0',
+            protocols: ['openai_video'],
+            sha256: 'b'.repeat(64),
+            contracts: { '': 'c'.repeat(64) },
+            price_current: true,
+            review: {
+              input: { channel_id: 3, rules: [{ branch: '' }] },
+              price_hash: 'd'.repeat(64),
+              version: 'v1',
+            },
+          },
+        ],
+      },
+    }
+    const renderReport = (report: PriceSyncReport) => (
+      <QueryClientProvider client={client}>
+        <PriceSyncFixture settings={SYNCED} report={report} />
+      </QueryClientProvider>
+    )
+    const view = render(renderReport(initial))
+    const task = initial.task_pricing
+    if (!task) throw new Error('Missing task pricing')
+    const update = (
+      batch = task.batch,
+      channel = 3,
+      command?: string,
+      ok = true
+    ) => {
+      view.rerender(
+        renderReport({
+          ...initial,
+          last_command: command
+            ? {
+                id: command,
+                action: 'recheck_task',
+                done_at: task.checked_at + 5,
+                ok,
+              }
+            : null,
+          task_pricing: {
+            ...task,
+            batch,
+            checked_at: task.checked_at + 5,
+            rows: task.rows.map((item) => ({ ...item, channel_id: channel })),
+          },
+        })
+      )
+    }
+    const approve = await screen.findByRole('button', { name: 'Approve' })
+    await waitFor(() => expect(approve).toBeEnabled())
+    await user.click(approve)
+    const reference = screen.getByLabelText('Settlement test reference')
+    await user.type(reference, 'case-7')
+    return { user, reference, update }
+  }
+
+  it('retains a same-batch draft and checks the byte length of the reference', async () => {
+    const request = vi.spyOn(api, 'put')
+    mockReviewPost()
+    const { user, reference, update } = await openApprovalDraft()
+    const submit = screen.getByRole('button', { name: 'Continue' })
+    await user.click(
+      screen.getByRole('switch', { name: 'Allow automatic channel binding' })
+    )
+    update()
+    expect(reference).toHaveValue('case-7')
+    expect(
+      screen.getByRole('switch', { name: 'Allow automatic channel binding' })
+    ).toBeChecked()
+    expect(submit).toBeEnabled()
+    await user.clear(reference)
+    await user.paste('测'.repeat(43))
+    expect(submit).toBeDisabled()
+    expect(screen.getByText(/exceeds 128 bytes/)).toBeInTheDocument()
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it('never transfers an approval to a different channel', async () => {
+    mockReviewPost()
+    const { reference, update } = await openApprovalDraft()
+    update('1111111111111111', 9)
+    expect(reference).toHaveValue('case-7')
+    expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled()
+    expect(
+      screen.queryByRole('button', { name: 'Load latest details for review' })
+    ).not.toBeInTheDocument()
+    expect(await screen.findByText(/no longer eligible/)).toBeInTheDocument()
+  })
+
+  it('does not truncate a pasted reference and accepts exactly 128 bytes', async () => {
+    mockReviewPost()
+    const { user, reference } = await openApprovalDraft()
+    const submit = screen.getByRole('button', { name: 'Continue' })
+    await user.clear(reference)
+    await user.paste('z'.repeat(129))
+    expect(reference).toHaveValue('z'.repeat(129))
+    expect(screen.getByText(/exceeds 128 bytes/)).toBeInTheDocument()
+    expect(submit).toBeDisabled()
+    await user.keyboard('{End}{Backspace}')
+    expect(reference).toHaveValue('z'.repeat(128))
+    expect(submit).toBeEnabled()
+  })
+
+  it('blocks on a failed formula reload and permits a successful retry without resubmitting', async () => {
+    const post = mockReviewPost()
+    const request = vi.spyOn(api, 'put')
+    const { user, reference, update } = await openApprovalDraft()
+    const submit = screen.getByRole('button', { name: 'Continue' })
+    await waitFor(() => expect(submit).toBeEnabled())
+    post.mockRejectedValueOnce(new Error('comparison unavailable'))
+    update('1111111111111111')
+    await user.click(
+      await screen.findByRole('button', {
+        name: 'Load latest details for review',
+      })
+    )
+    const retry = await screen.findByRole('button', { name: 'Retry' })
+    expect(submit).toBeDisabled()
+    expect(reference).toHaveValue('case-7')
+    await user.click(retry)
+    await waitFor(() => expect(submit).toBeEnabled())
+    expect(request).not.toHaveBeenCalled()
+    expect(
+      post.mock.calls.every(
+        ([url]) => url === '/api/option/price_sync/task_compare'
+      )
+    ).toBe(true)
+  })
+
+  it('restores the actual plugin after a same-batch conflict, even after a failed recheck', async () => {
+    mockReviewPost()
+    const request = vi
+      .spyOn(api, 'put')
+      .mockResolvedValueOnce({
+        data: { success: false, code: 'TASK_PLUGIN_CHANGED' },
+      })
+      .mockResolvedValue({ data: { success: true } })
+    const { user, reference, update } = await openApprovalDraft()
+    const version = screen.getByLabelText('Version')
+    await user.clear(version)
+    await user.type(version, '9.9.9')
+    await user.click(
+      screen.getByRole('switch', { name: 'Allow automatic channel binding' })
+    )
+    const submit = screen.getByRole('button', { name: 'Continue' })
+    await user.click(submit)
+    await user.type(
+      await screen.findByLabelText('Password', { selector: 'input' }),
+      'example-password'
+    )
+    await user.click(screen.getByRole('button', { name: 'Verify' }))
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(2))
+    const commandId = (index: number) =>
+      JSON.parse((request.mock.calls[index][1] as { value: string }).value)
+        .id as string
+    update(undefined, 3, commandId(1), false)
+    expect(await screen.findByText(/Recheck failed/)).toBeInTheDocument()
+    expect(submit).toBeDisabled()
+    await user.click(
+      screen.getByRole('button', { name: 'Recheck task pricing' })
+    )
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(3))
+    update(undefined, 3, commandId(2))
+    expect(
+      await screen.findByText(/Current plugin version: 1.0.0/)
+    ).toBeInTheDocument()
+    await user.click(
+      await screen.findByRole('button', {
+        name: 'Load latest details for review',
+      })
+    )
+    expect(screen.getByLabelText('Version')).toHaveValue('1.0.0')
+    expect(reference).toHaveValue('case-7')
+    expect(
+      screen.getByRole('switch', { name: 'Allow automatic channel binding' })
+    ).not.toBeChecked()
+    await waitFor(() => expect(submit).toBeEnabled())
+    expect(
+      request.mock.calls.filter(
+        ([url]) => url === '/api/option/price_sync/task_policy'
+      )
+    ).toHaveLength(1)
+  })
+
+  it('reads back a lost save response and never submits the proof twice', async () => {
+    mockReviewPost()
+    const request = vi
+      .spyOn(api, 'put')
+      .mockImplementationOnce(async (_url, data) => {
+        vi.mocked(api.get).mockResolvedValueOnce({
+          data: { success: true, data: [{ ...(data as object), revision: 1 }] },
+        })
+        throw new Error('response timeout')
+      })
+    const { user, reference } = await openApprovalDraft()
+    await user.click(screen.getByRole('button', { name: 'Continue' }))
+    await user.type(
+      await screen.findByLabelText('Password', { selector: 'input' }),
+      'example-password'
+    )
+    await user.click(screen.getByRole('button', { name: 'Verify' }))
+    await waitFor(() => expect(reference).not.toBeInTheDocument())
+    const writes = request.mock.calls.filter(
+      ([url]) => url === '/api/option/price_sync/task_policy'
+    )
+    expect(writes).toHaveLength(1)
+    expect(request.mock.calls[1]?.[2]?.headers ?? {}).not.toHaveProperty(
+      'X-Security-Proof'
+    )
+    expect(
+      JSON.parse((request.mock.calls[1][1] as { value: string }).value).action
+    ).toBe('recheck_task')
+  })
+
+  it('keeps the draft if the server cannot confirm the timed-out save', async () => {
+    mockReviewPost()
+    const request = vi
+      .spyOn(api, 'put')
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValue({ data: { success: true, data: {} } })
+    const { user, reference } = await openApprovalDraft()
+    await user.click(screen.getByRole('button', { name: 'Continue' }))
+    await user.type(
+      await screen.findByLabelText('Password', { selector: 'input' }),
+      'example-password'
+    )
+    await user.click(screen.getByRole('button', { name: 'Verify' }))
+    expect(
+      await screen.findByText(/Save could not be confirmed/)
+    ).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled()
+    expect(reference).toHaveValue('case-7')
+    expect(
+      request.mock.calls.filter(
+        ([url]) => url === '/api/option/price_sync/task_policy'
+      )
+    ).toHaveLength(1)
+  })
+
+  it('explains conflicts, rechecks once and requires a new review and proof', async () => {
+    const post = mockReviewPost()
+
+    const request = vi
+      .spyOn(api, 'put')
+      .mockResolvedValueOnce({
+        data: {
+          success: false,
+          code: 'TASK_RULE_CHANGED',
+          message: 'TASK_RULE_CHANGED',
+        },
+      })
+      .mockResolvedValue({ data: { success: true, data: { revision: 1 } } })
+    const { user, reference, update } = await openApprovalDraft()
+    await user.click(
+      screen.getByRole('switch', { name: 'Allow automatic channel binding' })
+    )
+    const submit = screen.getByRole('button', { name: 'Continue' })
+    await user.click(submit)
+    await user.type(
+      await screen.findByLabelText('Password', { selector: 'input' }),
+      'example-password'
+    )
+    await user.click(screen.getByRole('button', { name: 'Verify' }))
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(2))
+    expect(screen.getByText(/Check the latest formula/)).toBeInTheDocument()
+    expect(screen.queryByText('TASK_RULE_CHANGED')).not.toBeInTheDocument()
+    const cmd = JSON.parse(
+      (request.mock.calls[1][1] as { value: string }).value
+    )
+    expect(cmd.action).toBe('recheck_task')
+    expect(request.mock.calls[1][2]?.headers ?? {}).not.toHaveProperty(
+      'X-Security-Proof'
+    )
+    expect(submit).toBeDisabled()
+    update('1111111111111111', 3, cmd.id)
+    expect(reference).toHaveValue('case-7')
+    expect(submit).toBeDisabled()
+    await user.click(
+      await screen.findByRole('button', {
+        name: 'Load latest details for review',
+      })
+    )
+    expect(screen.getByLabelText('Settlement test reference')).toHaveValue(
+      'case-7'
+    )
+    expect(
+      screen.getByRole('switch', { name: 'Allow automatic channel binding' })
+    ).not.toBeChecked()
+    await waitFor(() => expect(submit).toBeEnabled())
+    await user.click(submit)
+    expect(
+      await screen.findByLabelText('Password', { selector: 'input' })
+    ).toHaveValue('')
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(
+      post.mock.calls.filter(([url]) => url === '/api/verify')
+    ).toHaveLength(1)
+  })
+
+  it.each([true, false])(
+    'handles batch updates without reusing changed prices (price changed %s)',
+    async (priceChanged) => {
+      if (!REPORT) throw new Error('Missing fixture')
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      })
+      const user = userEvent.setup()
+      const request = vi.spyOn(api, 'put')
+      const checked = Math.floor(Date.now() / 1000) - 10
+      const show = (batch: string, version: string) => {
+        const rows = ['first', 'second'].map((model) => ({
+          upstream_id: 'main',
+          model,
+          group: 'demo',
+          channel_id: 3,
+          state: 'approval_required',
+          plugin: 'example',
+          plugin_version: '1.0.0',
+          protocols: ['openai_video'],
+          sha256: 'b'.repeat(64),
+          contracts: { '': 'c'.repeat(64) },
+          price_current: true,
+          review: {
+            input: { channel_id: 3, rules: [{ branch: '' }] },
+            price_hash: (priceChanged && model === 'first' && version === 'v2'
+              ? 'e'
+              : 'a'
+            ).repeat(64),
+            version,
+          },
+        }))
+        if (!REPORT) throw new Error('Missing fixture')
+        return (
+          <QueryClientProvider client={client}>
+            <PriceSyncFixture
+              settings={SYNCED}
+              report={{
+                ...REPORT,
+                task_pricing: {
+                  checked_at: checked,
+                  batch,
+                  total: rows.length,
+                  rows,
+                },
+              }}
+            />
+          </QueryClientProvider>
+        )
+      }
+      const view = render(show('aaaaaaaaaaaaaaaa', 'v1'))
+      await user.click(
+        await screen.findByRole('checkbox', { name: 'Select first' })
+      )
+      await user.click(screen.getByRole('checkbox', { name: 'Select second' }))
+      await user.click(screen.getByRole('button', { name: /Batch approval/ }))
+      for (const name of ['first', 'second']) {
+        await user.type(
+          screen.getByRole('textbox', {
+            name: `Settlement test reference ${name}`,
+          }),
+          `test-${name}`
+        )
+      }
+      const firstRef = screen.getByRole('textbox', {
+        name: 'Settlement test reference first',
+      })
+      await user.clear(firstRef)
+      await user.paste('x'.repeat(129))
+      expect(firstRef).toHaveValue('x'.repeat(129))
+      expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled()
+      await user.clear(firstRef)
+      await user.type(firstRef, 'test-first')
+      view.rerender(show('bbbbbbbbbbbbbbbb', 'v2'))
+      if (priceChanged) {
+        expect(
+          await screen.findByText(/changed for first\./)
+        ).toBeInTheDocument()
+        expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled()
+        expect(
+          screen.queryByRole('button', {
+            name: 'Load latest details for review',
+          })
+        ).not.toBeInTheDocument()
+        expect(firstRef).toHaveValue('test-first')
+        expect(request).not.toHaveBeenCalled()
+        return
+      }
+      expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled()
+      await user.click(
+        await screen.findByRole('button', {
+          name: 'Load latest details for review',
+        })
+      )
+      for (const name of ['first', 'second']) {
+        expect(
+          screen.getByRole('textbox', {
+            name: `Settlement test reference ${name}`,
+          })
+        ).toHaveValue(`test-${name}`)
+      }
+      expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled()
+      expect(request).not.toHaveBeenCalled()
+    }
+  )
 
   it('limits selection to compatible routes and requires evidence for every model', async () => {
     if (!REPORT) throw new Error('Missing fixture')

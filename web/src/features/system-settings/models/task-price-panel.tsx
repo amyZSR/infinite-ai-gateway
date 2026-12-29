@@ -31,8 +31,18 @@ import {
 import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { AuthOperationError } from '@/lib/secure-verification'
+import { getServerErrorMessage } from '@/lib/server-error-message'
 
-import { getTaskPolicies, saveTaskPolicy } from '../api'
+import { getTaskGrants, getTaskPolicies, saveTaskPolicy } from '../api'
+import {
+  approvalMessage,
+  canReview,
+  draftPolicy,
+  matchesSavedPolicies,
+  needsRecheck,
+  referenceError,
+  useTaskFormulaComparison,
+} from './lib/task-approval'
 import {
   emptyFilters,
   matchesTaskFilters,
@@ -46,10 +56,16 @@ import {
   type TaskDiagnostics,
   type TaskTarget,
   type PriceSyncUpstream,
+  type PriceSyncReport,
   type TaskPolicy,
   type TaskPricePlugin,
 } from './lib/upstream-price-sync'
-import { TaskFilterBar, TaskFormulaComparison } from './task-price-comparison'
+import { GrantManager } from './task-automation'
+import {
+  TaskFilterBar,
+  TaskFormulaComparison,
+  TaskFormulaResult,
+} from './task-price-comparison'
 
 async function officialReleases() {
   const [
@@ -169,7 +185,11 @@ export function TaskPricePanel({
   snapshot,
   target,
   readOnly = false,
+  followDisabled = false,
   onRefresh,
+  onRecheck,
+  checking,
+  lastCommand,
   onSettings,
 }: {
   rows: TaskPriceRow[]
@@ -178,7 +198,11 @@ export function TaskPricePanel({
   snapshot?: TaskDiagnostics
   target?: TaskTarget
   readOnly?: boolean
+  followDisabled?: boolean
   onRefresh?: () => void
+  onRecheck?: () => Promise<string>
+  checking?: boolean
+  lastCommand?: PriceSyncReport['last_command']
   onSettings?: () => void
 }) {
   const { t } = useTranslation()
@@ -193,11 +217,27 @@ export function TaskPricePanel({
     row: TaskPriceRow
     policy: TaskPolicy
   } | null>(null)
+  // Keep drafts in this panel only. A new report must not stamp an old
+  // draft with a different batch without the operator reviewing it.
+  const [reviewNumber, setReviewNumber] = useState(0)
+  const [checkFailure, setCheckFailure] = useState('')
+  const [reviewedBatch, setReviewedBatch] = useState<string>()
+  const [failureCode, setFailureCode] = useState('')
+  const [checkId, setCheckId] = useState('')
+  const [reloaded, setReloaded] = useState(false)
   const [saving, setSaving] = useState(false)
   const [selected, setSelected] = useState<BatchItem[]>([])
   const [batch, setBatch] = useState<BatchItem[]>([])
   const [showFilters, setShowFilters] = useState(false)
   const [filters, setFilters] = useState(emptyFilters)
+  const [following, setFollowing] = useState('')
+  const authorizations = useQuery({
+    queryKey: ['price-sync', 'task-grants'],
+    queryFn: getTaskGrants,
+    enabled: snapshot?.follow_version === 1,
+    retry: false,
+    refetchInterval: snapshot?.follow_version === 1 ? 30000 : false,
+  })
   const [comparison, setComparison] = useState<string | null>(null)
   const verification = useSecureVerification()
   const policies = useQuery({
@@ -220,12 +260,38 @@ export function TaskPricePanel({
       (prev) => prev && { ...prev, policy: { ...prev.policy, ...changes } }
     )
   }
+  function beginReview() {
+    setReviewNumber((n) => n + 1)
+    setCheckFailure('')
+    setReviewedBatch(snapshot?.batch)
+    setCheckId('')
+    setFailureCode('')
+    setReloaded(false)
+  }
+  async function recheck() {
+    if (!onRecheck || checking) return
+    setCheckFailure('')
+    setCheckId('')
+    try {
+      const [id] = await Promise.all([onRecheck(), policies.refetch()])
+      setCheckId(id)
+    } catch (error) {
+      setCheckFailure(
+        getServerErrorMessage(error, t('Failed to send the request'))
+      )
+      setCheckId('')
+    }
+  }
+  const reviewOpen = Boolean(policy?.enabled || batch.length)
+  const needsReview =
+    reviewOpen &&
+    (needsRecheck(failureCode) || reviewedBatch !== snapshot?.batch || readOnly)
+  const approvalComparison = useTaskFormulaComparison(
+    policy?.enabled && !needsReview ? row : undefined,
+    reviewNumber
+  )
   async function save() {
-    if (
-      (!policy && batch.length < 2) ||
-      saving ||
-      (readOnly && policy?.enabled !== false)
-    ) {
+    if ((!policy && batch.length < 2) || saving || blocked || batchBlocked) {
       return
     }
     const stamp = {
@@ -233,12 +299,14 @@ export function TaskPricePanel({
       checked_at: snapshot?.checked_at,
       channel_id: row?.channel_id,
     }
+    let submitted = false
     setSaving(true)
     try {
       const proof = await verification.requestVerification({
         scope: 'price_sync.task.approve',
       })
       if (!proof) return
+      submitted = true
       if (policy) {
         await saveTaskPolicy(policy, proof.proof_token, stamp)
       } else {
@@ -263,7 +331,31 @@ export function TaskPricePanel({
       toast.success(t('Settings saved'))
     } catch (err) {
       const failure = AuthOperationError.from(err)
-      if (failure.code !== 'AUTH_CANCELLED') handleServerError(failure)
+      if (failure.code === 'AUTH_CANCELLED') return
+      let code = failure.code ?? ''
+      if (submitted && !code) {
+        const current = await policies.refetch()
+        const sent = policy ? [policy] : batch.map((item) => item.policy)
+        if (current.isSuccess && matchesSavedPolicies(sent, current.data)) {
+          setEditing(null)
+          setBatch([])
+          setSelected([])
+          onRefresh?.()
+          toast.success(t('The saved settings match your changes.'))
+          return
+        }
+        code = 'TASK_SAVE_UNKNOWN'
+      }
+      if (!approvalMessage(t, code)) {
+        handleServerError(failure)
+        return
+      }
+      setFailureCode(code)
+      setReloaded(false)
+      if (needsRecheck(code)) {
+        if (policy?.enabled === false) await policies.refetch()
+        else await recheck()
+      }
     } finally {
       setSaving(false)
     }
@@ -336,21 +428,250 @@ export function TaskPricePanel({
   }
   const eligible = new Set(visible.map((item) => available.get(item)?.key))
   const fresh = selected.filter((s) => eligible.has(s.key))
-  const blocked =
-    policy?.enabled &&
-    (readOnly ||
-      !policy.evidence.trim() ||
-      !policy.contract ||
-      Boolean(row?.branch_issues?.[policy.branch]?.length) ||
+  let fieldProblem = ''
+  if (policy?.enabled && row) {
+    const reference = referenceError(t, policy.evidence)
+    let field = ''
+    if (!policy.contract || row.branch_issues?.[policy.branch]?.length) {
+      field = t('Check branch')
+    } else if (
       !policy.plugin ||
-      !policy.protocol ||
+      /[:/\\\s]/.test(policy.plugin) ||
+      new TextEncoder().encode(policy.plugin).length > 30
+    ) {
+      field = t('Plugin')
+    } else if (
       !policy.plugin_version ||
-      !/^[0-9a-f]{64}$/i.test(policy.sha256) ||
-      ((row?.state === 'plugin_missing' ||
-        row?.state === 'binding_required' ||
-        !row?.channel_id) &&
-        !policy.bind) ||
-      (row?.state === 'plugin_missing' && !policy.install))
+      new TextEncoder().encode(policy.plugin_version).length > 64
+    ) {
+      field = t('Version')
+    } else if (!/^[0-9a-f]{64}$/i.test(policy.sha256)) field = 'SHA-256'
+    else if (
+      !policy.protocol ||
+      new TextEncoder().encode(policy.protocol).length > 48
+    ) {
+      field = t('Protocol')
+    } else if (row.state === 'plugin_missing' && !policy.install) {
+      field = t('Install this exact version automatically')
+    } else if (
+      (row.state === 'plugin_missing' ||
+        row.state === 'binding_required' ||
+        !row.channel_id) &&
+      !policy.bind
+    ) {
+      field = t('Allow automatic channel binding')
+    }
+    fieldProblem =
+      reference ||
+      (field
+        ? t('Check the required field “{{field}}” before continuing.', {
+            field,
+          })
+        : '')
+  }
+  const live = approvalComparison.data
+  const liveRule = Array.isArray(live?.upstream)
+    ? live.upstream.find((rule) => rule.branch === policy?.branch)
+    : undefined
+  const comparisonReady =
+    approvalComparison.isSuccess &&
+    approvalComparison.fetchStatus === 'idle' &&
+    Boolean(liveRule?.expr?.trim()) &&
+    (!row?.price_current || Boolean(live?.local_expr?.trim()))
+  const blocked =
+    failureCode === 'TASK_SAVE_UNKNOWN' ||
+    needsReview ||
+    Boolean(fieldProblem) ||
+    Boolean(policy?.enabled && !comparisonReady)
+  const batchBlocked =
+    batch.length > 0 &&
+    (needsReview ||
+      batch.some(
+        (item) =>
+          Boolean(referenceError(t, item.policy.evidence)) ||
+          !fresh.some((s) => s.key === item.key)
+      ))
+  const findLatest = (p: TaskPolicy, channel: number) =>
+    rows.find(
+      (item) =>
+        item.upstream_id === p.upstream_id &&
+        item.group === p.group &&
+        item.model === p.model &&
+        item.channel_id === channel
+    )
+  const latestRow =
+    row && policy && needsReview
+      ? findLatest(policy, row.channel_id)
+      : undefined
+  const latestPolicy =
+    policy &&
+    active.find(
+      (p) =>
+        p.upstream_id === policy.upstream_id &&
+        p.group === policy.group &&
+        p.model === policy.model
+    )
+  // Redacted batch rows have no old expression to display. Do not infer
+  // approval of a different price or route from the old reference.
+  const changedModels: string[] = []
+  const latestBatch = needsReview
+    ? batch.flatMap((item) => {
+        const latest = findLatest(item.policy, item.channel)
+        const currentItem = latest && available.get(latest)
+        if (
+          !currentItem ||
+          currentItem.scope !== item.scope ||
+          currentItem.policy.contract !== item.policy.contract ||
+          currentItem.policy.branch !== item.policy.branch ||
+          currentItem.review.price_hash !== item.review.price_hash
+        ) {
+          changedModels.push(item.policy.model)
+          return []
+        }
+        return [
+          {
+            ...currentItem,
+            policy: { ...currentItem.policy, evidence: item.policy.evidence },
+          },
+        ]
+      })
+    : []
+  const complete =
+    !readOnly &&
+    !policies.isError &&
+    !policies.isFetching &&
+    (!needsRecheck(failureCode) ||
+      (checkId !== '' &&
+        lastCommand?.id === checkId &&
+        lastCommand.ok &&
+        lastCommand.action === 'recheck_task'))
+  const eligibleAgain = policy
+    ? latestRow &&
+      canReview(latestRow, available.has(latestRow)) &&
+      (latestPolicy?.revision ?? 0) === policy.revision
+    : batch.length > 0 &&
+      latestBatch.length === batch.length &&
+      latestBatch.every((item) => item.scope === latestBatch[0].scope)
+  function loadReview() {
+    if (!complete || !eligibleAgain) return
+    if (latestRow && policy) {
+      const next = draftPolicy(latestRow, latestPolicy)
+      next.evidence = policy.evidence
+      setEditing({
+        row: latestRow,
+        policy: next,
+      })
+    } else {
+      setSelected(latestBatch)
+      setBatch(latestBatch)
+    }
+    beginReview()
+    setReloaded(true)
+  }
+  let reviewAction
+  if (needsReview) {
+    if (checking) {
+      reviewAction = (
+        <span>{t('Rechecking pricing. Your entries are kept.')}</span>
+      )
+    } else if (!complete) {
+      reviewAction = (
+        <Button
+          type='button'
+          size='sm'
+          variant='outline'
+          disabled={saving || policies.isFetching}
+          onClick={() => void recheck()}
+        >
+          {t('Recheck task pricing')}
+        </Button>
+      )
+    } else if (changedModels.length) {
+      reviewAction = (
+        <span className='break-all'>
+          {t(
+            'Price, route or eligibility changed for {{models}}. Cancel this batch and review these models individually.',
+            { models: changedModels.join(', ') }
+          )}
+        </span>
+      )
+    } else if (eligibleAgain) {
+      reviewAction = (
+        <Button
+          type='button'
+          size='sm'
+          variant='outline'
+          disabled={saving}
+          onClick={loadReview}
+        >
+          {t('Load latest details for review')}
+        </Button>
+      )
+    } else {
+      reviewAction = (
+        <span>
+          {t(
+            'The selection is no longer eligible. Close this window and check the model status.'
+          )}
+        </span>
+      )
+    }
+  }
+  let reviewNotice
+  if (needsReview || failureCode) {
+    let reason =
+      failureCode || (readOnly ? 'TASK_REPORT_EXPIRED' : 'TASK_REPORT_CHANGED')
+    if (complete && reason === 'TASK_REPORT_CHANGED' && row) {
+      if (!latestRow || latestRow.inspect_only) reason = 'TASK_CHANNEL_CHANGED'
+      else if (
+        latestRow.plugin !== row.plugin ||
+        latestRow.plugin_version !== row.plugin_version ||
+        latestRow.sha256 !== row.sha256 ||
+        JSON.stringify(row.protocols) !== JSON.stringify(latestRow.protocols)
+      ) {
+        reason = 'TASK_PLUGIN_CHANGED'
+      } else if (
+        latestRow.review?.price_hash !== row.review?.price_hash ||
+        latestRow.contracts?.[policy?.branch ?? ''] !==
+          row.contracts?.[policy?.branch ?? '']
+      ) {
+        reason = 'TASK_RULE_CHANGED'
+      }
+    }
+    reviewNotice = (
+      <div
+        role='alert'
+        className='border-destructive/40 grid gap-2 rounded-md border p-2 text-sm'
+      >
+        <p className='text-destructive'>{approvalMessage(t, reason)}</p>
+        {reason === 'TASK_PLUGIN_CHANGED' &&
+          latestRow?.plugin_version &&
+          complete && (
+            <p>
+              {t(
+                'Current plugin version: {{version}}. Reload to restore the plugin settings and reset both permissions.',
+                { version: latestRow.plugin_version }
+              )}
+            </p>
+          )}
+        {checkFailure && <p>{checkFailure}</p>}
+        {checkId && lastCommand?.id === checkId && !lastCommand.ok && (
+          <p>
+            {t('Recheck failed. Your draft is kept. Retry before submitting.')}
+          </p>
+        )}
+        {reviewAction}
+      </div>
+    )
+  } else if (reloaded) {
+    reviewNotice = (
+      <p role='status' className='text-sm'>
+        {t(
+          'Check the new details, settlement reference and permissions before continuing.'
+        )}
+      </p>
+    )
+  }
   const listed = fresh.filter((r) => r.listed).length
   return (
     <div className='min-w-0 space-y-3 text-sm'>
@@ -437,7 +758,10 @@ export function TaskPricePanel({
                 fresh.length !== selected.length ||
                 saving
               }
-              onClick={() => setBatch(fresh)}
+              onClick={() => {
+                beginReview()
+                setBatch(fresh)
+              }}
             >
               {t('Batch approval')} ({fresh.length}/20)
             </Button>
@@ -467,6 +791,37 @@ export function TaskPricePanel({
           )}
         </div>
       )}
+      {snapshot?.follow_version === 1 &&
+        fresh.length > 1 &&
+        fresh.length === selected.length && (
+          <details className='rounded-md border p-3'>
+            <summary className='cursor-pointer font-medium'>
+              {t('Enable automatic pricing')} · {listed}/{fresh.length}
+            </summary>
+            {fresh.map(({ key, policy: p, channel, listed: onSale }) => {
+              const match = visible.find((i) => available.get(i)?.key === key)
+              return (
+                <div className='mt-3 border-t pt-2 text-sm' key={key}>
+                  <strong>
+                    {p.model} · #{channel}
+                  </strong>
+                  {onSale && match && match.channel_enabled !== false ? (
+                    <GrantManager
+                      key={snapshot.batch}
+                      inline
+                      rows={[match]}
+                      source={match.upstream_id}
+                      snapshot={snapshot}
+                      readOnly={readOnly || followDisabled}
+                    />
+                  ) : (
+                    <p>{t('Not on channel')}</p>
+                  )}
+                </div>
+              )
+            })}
+          </details>
+        )}
       {!visible.length && (
         <p role='status' className='text-muted-foreground py-6 text-center'>
           {t('No results')}
@@ -483,6 +838,49 @@ export function TaskPricePanel({
               item.model,
             ])
             const comparing = comparison === identity
+            const grant = authorizations.data?.grants?.find(
+              (g) =>
+                g.upstream_id === item.upstream_id &&
+                g.group === item.group &&
+                g.channel_id === item.channel_id &&
+                g.model === item.model
+            )
+            const canFollow =
+              snapshot?.follow_version === 1 &&
+              !item.inspect_only &&
+              (grant ||
+                (item.listed &&
+                  item.channel_enabled !== false &&
+                  item.price_current &&
+                  item.state === 'approval_required' &&
+                  !item.managed))
+            let grantLabel = ''
+            const manageLabel = grant
+              ? t('Manage authorizations')
+              : t('Enable automatic pricing')
+            if (grant) {
+              if (grant.status !== 'active') {
+                grantLabel =
+                  grant.status === 'paused' ? t('Paused') : t('Revoked')
+              } else if (
+                !grant.until_revoked &&
+                grant.expires <= Date.now() / 1000
+              ) {
+                grantLabel = t('Expired')
+              } else if (grant.decision === 'approved') {
+                grantLabel =
+                  item.state === 'synced'
+                    ? t('Following prices')
+                    : t('Settlement verified')
+              } else if (grant.decision === 'no_evidence') {
+                grantLabel = t('Awaiting settlement')
+              } else {
+                grantLabel =
+                  grant.decision === 'active'
+                    ? t('Pending')
+                    : t('Manual review required')
+              }
+            }
             let status = t('Unknown')
             if (item.inspect_only) status = t('Diagnostics only')
             else if (item.listed !== undefined) {
@@ -517,12 +915,6 @@ export function TaskPricePanel({
                 p.group === item.group &&
                 p.model === item.model
             )
-            const branch =
-              old?.branch ??
-              item.branch ??
-              (Object.keys(item.contracts ?? {}).length === 1
-                ? Object.keys(item.contracts ?? {})[0]
-                : '')
             return (
               <div
                 key={identity}
@@ -576,37 +968,42 @@ export function TaskPricePanel({
                     ? t('Effective price matches')
                     : priceSyncReasonText(t, item.state)}
                   <p className='text-muted-foreground text-xs'>{annotation}</p>
+                  {grantLabel && (
+                    <p className='text-xs font-medium'>{grantLabel}</p>
+                  )}
                 </div>
                 <div className='col-start-2 flex flex-wrap gap-1 lg:col-auto'>
+                  {canFollow && (
+                    <Button
+                      type='button'
+                      size='sm'
+                      aria-expanded={following === identity}
+                      disabled={(readOnly || followDisabled) && !grant}
+                      onClick={() => {
+                        setFollowing(following === identity ? '' : identity)
+                        setComparison(null)
+                      }}
+                    >
+                      {following === identity ? t('Close') : manageLabel}
+                    </Button>
+                  )}
                   {old?.enabled && !item.inspect_only && (
                     <Button
                       type='button'
                       size='sm'
                       variant='outline'
-                      onClick={() =>
+                      onClick={() => {
+                        beginReview()
                         setEditing({
                           row: item,
                           policy: { ...old, enabled: false },
                         })
-                      }
+                      }}
                     >
                       {t('Stop managing')}
                     </Button>
                   )}
-                  {item.inspect_only ||
-                  readOnly ||
-                  !Object.values(item.contracts ?? {}).some(Boolean) ||
-                  [
-                    'protocol_mismatch',
-                    'route_conflict',
-                    'price_conflict',
-                    'invalid_rule',
-                    'usage_mismatch',
-                    'unknown',
-                    'alias_review',
-                    'binding_limit',
-                  ].includes(item.state) ||
-                  (item.state === 'approval_required' && !candidate) ? (
+                  {readOnly || !canReview(item, Boolean(candidate)) ? (
                     <Button
                       type='button'
                       size='sm'
@@ -619,34 +1016,18 @@ export function TaskPricePanel({
                     <Button
                       type='button'
                       size='sm'
-                      variant='default'
+                      variant={canFollow ? 'outline' : 'default'}
                       disabled={
                         !policies.data ||
                         !Object.values(item.contracts ?? {}).some(Boolean)
                       }
-                      onClick={() =>
+                      onClick={() => {
+                        beginReview()
                         setEditing({
                           row: item,
-                          policy: {
-                            upstream_id: item.upstream_id,
-                            group: item.group,
-                            model: item.model,
-                            branch,
-                            contract: item.contracts?.[branch] ?? '',
-                            revision: old?.revision ?? 0,
-                            plugin: item.plugin ?? old?.plugin ?? '',
-                            plugin_version:
-                              item.plugin_version ?? old?.plugin_version ?? '',
-                            sha256: item.sha256 ?? old?.sha256 ?? '',
-                            protocol:
-                              old?.protocol ?? item.protocols?.[0] ?? '',
-                            bind: false,
-                            install: false,
-                            enabled: true,
-                            evidence: '',
-                          },
+                          policy: draftPolicy(item, old),
                         })
-                      }
+                      }}
                     >
                       {reviewLabel}
                     </Button>
@@ -665,6 +1046,18 @@ export function TaskPricePanel({
                     </Button>
                   )}
                 </div>
+                {canFollow && following === identity && (
+                  <div className='col-span-full min-w-0'>
+                    <GrantManager
+                      key={JSON.stringify([identity, snapshot?.batch])}
+                      inline
+                      rows={[item]}
+                      source={item.upstream_id}
+                      snapshot={snapshot}
+                      readOnly={readOnly || followDisabled}
+                    />
+                  </div>
+                )}
                 {comparing && (
                   <div className='col-span-full min-w-0'>
                     <TaskFormulaComparison row={item} />
@@ -712,7 +1105,10 @@ export function TaskPricePanel({
         <ConfirmDialog
           open
           onOpenChange={(v) => {
-            if (!v && !saving) setBatch([])
+            if (!v && !saving) {
+              if (needsReview) setSelected([])
+              setBatch([])
+            }
           }}
           title={`${t('Approve task pricing')} (${batch.length})`}
           desc={`${batch[0].policy.group} · #${batch[0].channel} · ${
@@ -720,15 +1116,7 @@ export function TaskPricePanel({
           } ${batch[0].policy.plugin_version} · ${batch[0].policy.protocol}`}
           className='max-h-[90vh] overflow-auto'
           isLoading={saving}
-          disabled={
-            saving ||
-            readOnly ||
-            batch.some(
-              (item) =>
-                !item.policy.evidence.trim() ||
-                !fresh.some((s) => s.key === item.key)
-            )
-          }
+          disabled={saving || batchBlocked}
           handleConfirm={() => void save()}
         >
           <p className='text-sm'>
@@ -744,6 +1132,12 @@ export function TaskPricePanel({
           <p className='text-xs break-all'>
             SHA-256 · {batch[0].policy.sha256}
           </p>
+          {reviewNotice}
+          <p className='text-muted-foreground text-xs'>
+            {t(
+              'Enter a real test or reconciliation ID, up to 128 bytes. This page cannot verify the final charge.'
+            )}
+          </p>
           {batch.map(({ key, policy: p, usage, listed }) => (
             <div key={key} className='grid gap-1 border-t py-2 text-sm'>
               <strong>
@@ -755,7 +1149,6 @@ export function TaskPricePanel({
                 <Input
                   aria-label={`${t('Settlement test reference')} ${p.model}`}
                   value={p.evidence}
-                  maxLength={128}
                   onChange={(event) => {
                     const evidence = event.target.value
                     setBatch((prev) =>
@@ -768,6 +1161,11 @@ export function TaskPricePanel({
                   }}
                 />
               </Label>
+              {p.evidence && referenceError(t, p.evidence) && (
+                <p className='text-destructive'>
+                  {referenceError(t, p.evidence)}
+                </p>
+              )}
             </div>
           ))}
         </ConfirmDialog>
@@ -798,7 +1196,9 @@ export function TaskPricePanel({
                   <p className='text-destructive'>
                     {t('Approval may list this model at the next sync.')}
                   </p>
-                  <TaskFormulaComparison row={row} />
+                  {!needsReview && (
+                    <TaskFormulaResult query={approvalComparison} />
+                  )}
                   <p>
                     {t(
                       'Approval allows future price updates for this rule. Verify the protocol and settlement first.'
@@ -853,7 +1253,11 @@ export function TaskPricePanel({
                     </Button>
                     {matches.isError && <p>{t('Check failed')}</p>}
                     {matches.data?.length === 0 && (
-                      <p>{t('No matching plugin')}</p>
+                      <p>
+                        {t(
+                          'No official candidate found. Existing plugins are checked separately.'
+                        )}
+                      </p>
                     )}
                     {matches.data?.map((m) => (
                       <Button
@@ -879,12 +1283,16 @@ export function TaskPricePanel({
                     <Label key={field} className='grid gap-1'>
                       {label}
                       <Input
-                        maxLength={field === 'evidence' ? 128 : undefined}
                         value={policy[field]}
                         onChange={(e) => patch({ [field]: e.target.value })}
                       />
                     </Label>
                   ))}
+                  <p className='text-muted-foreground text-xs'>
+                    {t(
+                      'Enter a real test or reconciliation ID, up to 128 bytes. This page cannot verify the final charge.'
+                    )}
+                  </p>
                   {row.protocols?.length ? (
                     <p>{row.protocols.join(', ')}</p>
                   ) : null}
@@ -895,6 +1303,11 @@ export function TaskPricePanel({
                     />
                     {t('Install this exact version automatically')}
                   </Label>
+                  <p className='text-muted-foreground text-xs'>
+                    {t(
+                      'Only allow installation of a verified version that is missing.'
+                    )}
+                  </p>
                   <Label>
                     <Switch
                       checked={policy.bind}
@@ -902,16 +1315,25 @@ export function TaskPricePanel({
                     />
                     {t('Allow automatic channel binding')}
                   </Label>
+                  <p className='text-muted-foreground text-xs'>
+                    {t(
+                      'Only allow a new binding after checking the target channel. Leave both off for an existing working route.'
+                    )}
+                  </p>
                 </div>
               )}
             </div>
             <SheetFooter>
-              {blocked && (
-                <p className='text-muted-foreground text-xs'>
+              {reviewNotice}
+              {policy.enabled && !needsReview && !comparisonReady && (
+                <p role='status' className='text-destructive text-xs'>
                   {t(
-                    'Check the branch, plugin, protocol, permissions and settlement reference.'
+                    'Load the current formula for this branch before continuing.'
                   )}
                 </p>
+              )}
+              {fieldProblem && !needsReview && (
+                <p className='text-muted-foreground text-xs'>{fieldProblem}</p>
               )}
               <div className='flex flex-wrap justify-end gap-2'>
                 <Button
@@ -1004,7 +1426,7 @@ export function TaskRecommendations({
         <StatusBadge variant='info' label={t('Recommendations only')} />
         <span>
           {t(
-            'Manual approval is required. Recommendations never install plugins, bind channels, change prices or list models.'
+            'Recommendations do not execute actions. Manage authorizations above.'
           )}
         </span>
       </div>

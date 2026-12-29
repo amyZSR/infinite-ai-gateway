@@ -2,6 +2,7 @@ package service
 
 import (
 	"crypto/hmac"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -163,6 +164,20 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 	}
 	var normalized any
 	switch operation.Scope {
+	case VerificationScopePriceSyncGrant:
+		var target struct {
+			Action   string `json:"action"`
+			Target   string `json:"target"`
+			Revision int64  `json:"revision"`
+		}
+		if len(fields) != 3 || common.Unmarshal(operation.Context, &target) != nil || len(target.Target) != 64 || target.Revision < 0 ||
+			(target.Action != "activate" && target.Action != "pause" && target.Action != "revoke") || (target.Action != "activate" && target.Revision == 0) {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		if _, err := hex.DecodeString(target.Target); err != nil {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = target
 	case VerificationScopeChannelKeyRead:
 		var context ChannelKeyReadContext
 		if len(fields) != 1 || common.Unmarshal(fields["channel_id"], &context.ChannelID) != nil || context.ChannelID <= 0 {
@@ -312,7 +327,7 @@ type VerificationRequirements struct {
 // securityVerificationPolicy is the only operation-to-method policy. Device
 // support and disabled providers never turn an enrolled factor into an absent one.
 func securityVerificationPolicy(scope string, state model.UserVerificationState) ([]VerificationMethodOption, error) {
-	if scope == VerificationScopePriceSyncTask && state.Role != common.RoleRootUser {
+	if (scope == VerificationScopePriceSyncTask || scope == VerificationScopePriceSyncGrant) && state.Role != common.RoleRootUser {
 		return nil, ErrVerificationForbidden
 	}
 	var methods []string
@@ -330,7 +345,7 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 		}
 	case VerificationScopePasskeyRegister, VerificationScopeTwoFASetup,
 		VerificationScopeAccessTokenGenerate, VerificationScopeAccessTokenUpdate, VerificationScopeAccessTokenRevoke,
-		VerificationScopePriceSyncTokenGenerate, VerificationScopePriceSyncTask,
+		VerificationScopePriceSyncTokenGenerate, VerificationScopePriceSyncTask, VerificationScopePriceSyncGrant,
 		VerificationScopeAccountBind, VerificationScopeAccountUnbind,
 		VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
 		VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,

@@ -9,7 +9,9 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/middleware"
@@ -24,6 +26,10 @@ func init() {
 	// has it.
 	auditContentTemplates["price_sync.credentials_update"] = "Updated the price sync credentials"
 }
+
+// Include newly approved work in the existing poll, even for daily upstream
+// checks. A gateway restart already forces a new worker read.
+var taskGrantReady atomic.Uint64
 
 // GetUpstreamPriceSyncRevision answers the poll of the price sync service
 // (deploy kit). The service polls without a credential, so polling adds no
@@ -52,6 +58,7 @@ func GetUpstreamPriceSyncRevision(c *gin.Context) {
 		mac.Write([]byte(common.OptionMap[key]))
 		mac.Write([]byte{0})
 	}
+	mac.Write([]byte("task-grants\x00" + strconv.FormatUint(taskGrantReady.Load(), 10)))
 	configRevision := operation_setting.UpstreamPriceSyncConfigRevision()
 	common.OptionMapRWMutex.RUnlock()
 	common.ApiSuccess(c, gin.H{"revision": hex.EncodeToString(mac.Sum(nil)[:16]), "config_revision": configRevision})

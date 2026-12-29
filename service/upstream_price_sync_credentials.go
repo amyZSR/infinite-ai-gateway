@@ -46,6 +46,7 @@ const (
 // token: its grant and lifetime are fixed on the server, so the proof binds no
 // context and serves no other token.
 const VerificationScopePriceSyncTokenGenerate = "price_sync.token.generate"
+const VerificationScopePriceSyncGrant = "price_sync.task.grant"
 const VerificationScopePriceSyncTask = "price_sync.task.approve"
 
 func init() {
@@ -54,6 +55,7 @@ func init() {
 	// upstream has it.
 	accessTokenVerificationScopes[VerificationScopePriceSyncTokenGenerate] = ""
 	accessTokenVerificationScopes[VerificationScopePriceSyncTask] = ""
+	accessTokenVerificationScopes[VerificationScopePriceSyncGrant] = ""
 }
 
 // PriceSyncTokenScopes is the grant of the service's token: settings, channels

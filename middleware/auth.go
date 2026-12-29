@@ -337,6 +337,7 @@ func setAccessTokenContext(c *gin.Context, lookup *accessTokenLookup) {
 		c.Set("access_token_scopes", []string{})
 		return
 	}
+	c.Set("price_sync_internal", lookup.token.InternalOnly)
 	c.Set("access_token_id", lookup.token.Id)
 	c.Set("access_token_scopes", lookup.token.GetScopes())
 	c.Set(accessTokenIdentityContextKey, service.AuthIdentity{

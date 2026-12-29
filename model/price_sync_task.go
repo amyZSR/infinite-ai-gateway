@@ -15,6 +15,7 @@ import (
 // One explicit approval per upstream/group/model. The worker's report is
 // untrusted and never confers authority to install a plugin or publish a model.
 type PriceSyncTaskPolicy struct {
+	GrantRevision   int64  `json:"-"`
 	Scope           string `gorm:"primaryKey;size:64" json:"scope"`
 	UpstreamID      string `gorm:"size:128" json:"upstream_id"`
 	AddressHash     string `gorm:"size:64" json:"-"`
@@ -118,6 +119,9 @@ func FinishPriceSyncInstall(p PriceSyncTaskPolicy, state string) error {
 // previously disabled plugin back on or overwrite a concurrent manual upload.
 func InsertPriceSyncPlugin(p PriceSyncTaskPolicy, plugin *TaskPlugin) error {
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockTaskGrant(tx, p, "install"); err != nil {
+			return err
+		}
 		var policy PriceSyncTaskPolicy
 		if err := lockForUpdate(tx).Where("scope = ? AND revision = ? AND enabled = ?", p.Scope, p.Revision, true).First(&policy).Error; err != nil {
 			return err
@@ -158,6 +162,9 @@ func QuarantinePriceSyncPlugin(plugin *TaskPlugin) error {
 
 func ApplyPriceSyncTaskPrice(p PriceSyncTaskPolicy, change ModelPricingChange, expr string) error {
 	return updateModelPricing([]ModelPricingChange{change}, func(tx *gorm.DB) error {
+		if err := lockTaskPrice(tx, p, change, expr); err != nil {
+			return err
+		}
 		result := tx.Model(&PriceSyncTaskPolicy{}).Where("scope = ? AND revision = ? AND enabled = ?", p.Scope, p.Revision, true).
 			Updates(map[string]any{"last_expr": expr, "revision": p.Revision + 1})
 		if result.Error != nil {
@@ -177,6 +184,9 @@ func PublishPriceSyncTask(p PriceSyncTaskPolicy, expected *Channel, version stri
 	lock.Lock()
 	defer lock.Unlock()
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockTaskGrant(tx, p, "publish"); err != nil {
+			return err
+		}
 		values, _, _, err := readModelPricingMaps(lockForUpdate(tx))
 		if err != nil {
 			return err
@@ -203,6 +213,9 @@ func PublishPriceSyncTask(p PriceSyncTaskPolicy, expected *Channel, version stri
 		updates := map[string]any{}
 		approval := map[string]any{"verified_channel": ch.Id, "revision": policy.Revision + 1}
 		if !ch.GetSetting().BindsTaskPlugin(p.Plugin) {
+			if err := lockTaskGrant(tx, p, "bind"); err != nil {
+				return err
+			}
 			if !policy.Bind || policy.BoundChannel != 0 || policy.VerifiedChannel != 0 {
 				return errors.New("plugin binding not authorized")
 			}
@@ -227,6 +240,9 @@ func PublishPriceSyncTask(p PriceSyncTaskPolicy, expected *Channel, version stri
 			approval["bound_channel"] = ch.Id
 		}
 		if !slices.Contains(ch.GetModels(), p.ModelName) {
+			if err := lockTaskGrant(tx, p, "list"); err != nil {
+				return err
+			}
 			ch.Models = strings.Join(append(ch.GetModels(), p.ModelName), ",")
 			updates["models"] = ch.Models
 		}

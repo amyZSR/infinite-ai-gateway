@@ -19,6 +19,54 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTaskPriceEstimateAndFollow(t *testing.T) {
+	local := 1.3
+	for _, tc := range []struct {
+		key, unit, expr, old, next  string
+		qty, base, projected, after float64
+	}{
+		{"seconds", "second", `u("resolution") == "720P" ? tier("720P",u("seconds")*0.60) : tier("other",u("seconds")*1.2)`, "0.60", "0.65", 5, 3, 3.9, 4.225},
+		{"tokens", "token", `u("resolution") == "720P" ? tier("720P",u("tokens")*42.5/1000000) : tier("other",u("tokens")*25/1000000)`, "42.5", "43.5", 100000, 4.25, 5.525, 5.655},
+		{"image_count", "count", `tier("per-image",u("image_count")*0.1)`, "0.1", "0.11", 2, 0.2, 0.26, 0.286},
+	} {
+		fields := map[string]jsplugin.UsageFieldSchema{tc.key: {Type: "number", Unit: tc.unit}}
+		facts := map[string]any{tc.key: tc.qty}
+		if tc.unit != "count" {
+			fields["resolution"] = jsplugin.UsageFieldSchema{Type: "enum", Enum: []string{"720P", "1080P"}}
+			facts["resolution"] = "720P"
+		}
+		rule := TaskRule{Mode: "tiered_expr", Expr: tc.expr, Fields: fields}
+		key := TaskPriceInput{Model: "demo"}
+		before := taskContract(rule, key)
+		require.NotEmpty(t, before)
+		c := TaskPriceComparison{Fields: fields, Upstream: []TaskFormula{{Expr: tc.expr}}, LocalExpr: tc.expr, UpstreamRatio: 1, LocalRatio: &local}
+		initial := c.Estimate(facts)
+		require.NotNil(t, initial)
+		require.Equal(t, tc.base, initial.Upstream)
+		require.Equal(t, tc.projected, initial.Projected)
+		rule.Expr = strings.Replace(tc.expr, tc.old, tc.next, 1)
+		require.Equal(t, before, taskContract(rule, key))
+		require.True(t, TaskPriceInRange(tc.expr, rule.Expr, 10))
+		c.Upstream[0].Expr = rule.Expr
+		quote := c.Estimate(facts)
+		require.NotNil(t, quote)
+		require.NotNil(t, quote.Current)
+		require.Equal(t, tc.projected, *quote.Current)
+		require.Equal(t, tc.after, quote.Projected)
+		if tc.unit == "token" {
+			rule.Expr = strings.Replace(rule.Expr, "1000000", "1000", 1)
+			require.NotEqual(t, before, taskContract(rule, key))
+			require.Equal(t, "openai_video", TaskTargetProtocol(TaskPriceInput{Endpoints: []string{"openai-video"}, Rules: []TaskRule{rule}}))
+		}
+		for _, bad := range []any{0.0, -1.0, 1e50, "5", nil} {
+			facts[tc.key] = bad
+			require.Nil(t, c.Estimate(facts))
+		}
+		delete(facts, tc.key)
+		require.Nil(t, c.Estimate(facts))
+	}
+}
+
 func TestPriceSyncTaskRules(t *testing.T) {
 	rule := TaskRule{Mode: "tiered_expr", Expr: `tier("basic", u("seconds") * 0.02)`, Fields: map[string]jsplugin.UsageFieldSchema{"seconds": {Type: "number", Unit: "second"}}}
 	input := TaskPriceInput{Model: "example-video"}
@@ -149,6 +197,8 @@ func TestPriceSyncAdapter(t *testing.T) {
 		require.False(t, missingTaskAdapterFacts("manual", name, estimate, nil))
 		require.Equal(t, adapter.Digest, TaskAdapterFor(name, rule).Digest)
 		p := model.PriceSyncTaskPolicy{Enabled: true, Install: true, Plugin: adapter.Key, Version: adapter.Version, Digest: adapter.Digest, Protocol: adapter.Protocol, ModelName: name, Evidence: "fixture"}
+		require.True(t, ReplayTaskPackage(t.Context(), p, rule, adapter.Source))
+		require.False(t, ReplayTaskPackage(t.Context(), p, rule, []byte("changed")))
 		_, err := DownloadTaskRelease(t.Context(), p, rule)
 		require.NoError(t, err)
 		plugin, err := jsplugin.CompilePlugin(string(adapter.Source), jsplugin.Options{})

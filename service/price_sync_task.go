@@ -47,6 +47,7 @@ type TaskPriceResult struct {
 	Adapter       *TaskAdapter              `json:"adapter,omitempty"`
 	State         string                    `json:"state"`
 	Managed       bool                      `json:"managed"`
+	Automatic     bool                      `json:"automatic,omitempty"`
 	PriceCurrent  bool                      `json:"price_current,omitempty"`
 	BillingKinds  []string                  `json:"billing_kinds,omitempty"`
 	BranchIssues  map[string][]string       `json:"branch_issues,omitempty"`
@@ -70,6 +71,12 @@ type TaskPriceResult struct {
 func TaskDigest(value any) string {
 	data, _ := common.Marshal(value)
 	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+// AutomaticTaskContract makes automatic policies fail closed on a gateway
+// which predates explicit, revocable grants.
+func AutomaticTaskContract(contract string) string {
+	return TaskDigest([]string{"grant-v1", contract})
 }
 
 func TaskScope(id, group, name string) string { return TaskDigest([]string{id, group, name}) }
@@ -126,16 +133,9 @@ func taskContract(rule TaskRule, input TaskPriceInput) string {
 				}
 			}
 		}
-		// Only coefficients directly pricing a measurement may vary.
-		// A multiplier in a selection condition changes the billing tiers.
-		if call, ok := node.(*ast.CallNode); ok && len(call.Arguments) == 2 {
-			if id, ok := call.Callee.(*ast.IdentifierNode); ok && id.Value == "tier" {
-				normalizeTaskCoefficient(call.Arguments[1])
-			}
-		}
 		return false
 	})
-	normalizeTaskCoefficient(tree.Node)
+	_, scaled := taskUnitPrices(tree.Node, rule.Fields)
 	if dynamic {
 		return ""
 	}
@@ -150,34 +150,80 @@ func taskContract(rule TaskRule, input TaskPriceInput) string {
 		f := rule.Fields[name]
 		fields = append(fields, []any{name, f.Type, f.Unit, slices.Sorted(slices.Values(f.Enum))})
 	}
-	return TaskDigest([]any{input.UpstreamID, input.Group, input.Model, rule.Branch, v, tree.Node.String(), fields, input.Endpoints, input.Ordinary})
+	identity := []any{input.UpstreamID, input.Group, input.Model, rule.Branch, v, tree.Node.String(), fields, input.Endpoints, input.Ordinary}
+	if scaled {
+		// Legacy approvals froze the token price (including a literal 1).
+		// They must not silently acquire permission to change this coefficient.
+		identity = append(identity, "token-per-million-v1")
+	}
+	return TaskDigest(identity)
 }
 
-func normalizeTaskCoefficient(n ast.Node) {
-	mul, ok := n.(*ast.BinaryNode)
-	if !ok || mul.Operator != "*" {
-		return
-	}
-	call, ok := mul.Left.(*ast.CallNode)
-	if !ok {
-		return
-	}
-	if id, ok := call.Callee.(*ast.IdentifierNode); !ok || id.Value != "u" {
-		return
-	}
-	switch price := mul.Right.(type) {
-	case *ast.IntegerNode:
-		if price.Value <= 0 {
+// Only visit price leaves. A multiplication in a condition or in an
+// arbitrary expression is never an adjustable price. Mutate the parsed
+// copy, never the source expression used for billing.
+func taskUnitPrices(root ast.Node, fields map[string]jsplugin.UsageFieldSchema) ([]float64, bool) {
+	var prices []float64
+	var scaled bool
+	var visit func(ast.Node)
+	visit = func(node ast.Node) {
+		if cond, ok := node.(*ast.ConditionalNode); ok {
+			visit(cond.Exp1)
+			visit(cond.Exp2)
 			return
 		}
-	case *ast.FloatNode:
-		if price.Value <= 0 {
+		if call, ok := node.(*ast.CallNode); ok {
+			id, ok := call.Callee.(*ast.IdentifierNode)
+			if !ok || id.Value != "tier" || len(call.Arguments) != 2 {
+				return
+			}
+			node = call.Arguments[1]
+		}
+		mul, ok := node.(*ast.BinaryNode)
+		if !ok {
 			return
 		}
-	default:
-		return
+		perMillion := mul.Operator == "/"
+		if perMillion {
+			divisor, literal := mul.Right.(*ast.IntegerNode)
+			if !literal || divisor.Value != 1_000_000 {
+				return
+			}
+			mul, ok = mul.Left.(*ast.BinaryNode)
+		}
+		if !ok || mul.Operator != "*" {
+			return
+		}
+		call, ok := mul.Left.(*ast.CallNode)
+		if !ok || len(call.Arguments) != 1 {
+			return
+		}
+		id, ok := call.Callee.(*ast.IdentifierNode)
+		key, literal := call.Arguments[0].(*ast.StringNode)
+		if !ok || id.Value != "u" || !literal {
+			return
+		}
+		if fields != nil && perMillion && fields[key.Value].Unit != "token" {
+			return
+		}
+		var price float64
+		switch n := mul.Right.(type) {
+		case *ast.IntegerNode:
+			price = float64(n.Value)
+		case *ast.FloatNode:
+			price = n.Value
+		default:
+			return
+		}
+		if !(price > 0) || math.IsInf(price, 0) {
+			return
+		}
+		prices = append(prices, price)
+		scaled = scaled || perMillion
+		mul.Right = &ast.IntegerNode{Value: 1}
 	}
-	mul.Right = &ast.IntegerNode{Value: 1}
+	visit(root)
+	return prices, scaled
 }
 
 func TaskFieldIssues(rule TaskRule, local map[string]jsplugin.UsageFieldSchema) []string {
@@ -201,7 +247,7 @@ func TaskFieldIssues(rule TaskRule, local map[string]jsplugin.UsageFieldSchema) 
 func TaskPluginDigest(plugin *jsplugin.LoadedPlugin) (string, error) {
 	if jsplugin.DefaultRegistry.ActiveOverridePlugins()[plugin.Meta.Key] != nil {
 		row, err := model.GetTaskPluginVersion(plugin.Meta.Key, "")
-		if err != nil || !row.Enabled || row.Version != plugin.Meta.Version {
+		if err != nil || row == nil || !row.Active || !row.Enabled || row.Version != plugin.Meta.Version {
 			return "", errors.New("plugin runtime changed")
 		}
 		if fmt.Sprintf("%x", sha256.Sum256([]byte(row.Source))) != row.SourceHash {
@@ -227,6 +273,67 @@ func TaskProtocols(meta jsplugin.Meta, name string) []string {
 		names = append(names, "native")
 	}
 	return names
+}
+
+// Select a media protocol only from a single declared endpoint with a
+// matching billing schema. Never infer it from the model name or plugin order.
+func TaskTargetProtocol(input TaskPriceInput) string {
+	if len(input.Rules) != 1 || len(input.Endpoints) != 1 || input.Ordinary {
+		return ""
+	}
+	fields := input.Rules[0].Fields
+	_, video := fields["seconds"]
+	video = video || fields["tokens"].Unit == "token" && billingexpr.UsedUsageKeys(input.Rules[0].Expr)["tokens"]
+	_, image := fields["image_count"]
+	if video == image {
+		return ""
+	}
+	switch input.Endpoints[0] {
+	case "openai-video":
+		if video {
+			return "openai_video"
+		}
+	case "image-generation":
+		if image {
+			return "openai_image"
+		}
+	}
+	return ""
+}
+
+func taskTargetProtocols(protocols []string, target string) []string {
+	if target == "" {
+		return protocols
+	}
+	var matches []string
+	for _, p := range protocols {
+		if p == target {
+			matches = append(matches, p)
+		}
+	}
+	return matches
+}
+
+// Multiple installed plugins may declare the same model. Only the channel's
+// sole explicit binding may resolve that ambiguity.
+func TaskBoundCandidate(g *jsplugin.RoutingGeneration, ch *model.Channel, name string) string {
+	if ch == nil {
+		return ""
+	}
+	settings, ok := taskChannelSetting(ch)
+	if !ok {
+		return ""
+	}
+	key := ""
+	for _, candidate := range g.PluginsByModel(name) {
+		if settings.BindsTaskPlugin(candidate.Meta.Key) {
+			if key != "" {
+				return ""
+			}
+			key = candidate.Meta.Key
+		}
+	}
+	return key
 }
 
 func taskSubmitRoute(route jsplugin.Route, name string) bool {
@@ -310,7 +417,15 @@ func taskPriceCurrent(entry model.ModelPricingEntry, plugin, name, expr string, 
 		entry.Effective["billing_setting.billing_expr"] == expr
 }
 
-func CheckTaskPrice(input TaskPriceInput, entry model.ModelPricingEntry) (r TaskPriceResult) {
+func CheckTaskPrice(input TaskPriceInput, entry model.ModelPricingEntry) TaskPriceResult {
+	return inspectTaskPrice(input, entry, false)
+}
+
+// Review a new grant independently from a previous suspended grant.
+func InspectTaskCandidate(input TaskPriceInput, entry model.ModelPricingEntry) TaskPriceResult {
+	return inspectTaskPrice(input, entry, true)
+}
+func inspectTaskPrice(input TaskPriceInput, entry model.ModelPricingEntry, candidate bool) (r TaskPriceResult) {
 	r.Input = input
 	r.State = "unknown"
 	if input.Model == "" || len(input.Model) > 191 || input.Model != strings.TrimSpace(input.Model) || strings.ContainsAny(input.Model, ",\r\n") ||
@@ -325,7 +440,11 @@ func CheckTaskPrice(input TaskPriceInput, entry model.ModelPricingEntry) (r Task
 	if err != nil {
 		return
 	}
+	if candidate && policy.GrantRevision > 0 {
+		policy = model.PriceSyncTaskPolicy{}
+	}
 	r.Managed = policy.Scope != ""
+	r.Automatic = policy.GrantRevision > 0
 	r.Policy = policy
 	r.Version = entry.Version
 	var channelSetting dto.ChannelSettings
@@ -399,8 +518,11 @@ func CheckTaskPrice(input TaskPriceInput, entry model.ModelPricingEntry) (r Task
 		case 1:
 			r.Plugin = candidates[0].Meta.Key
 		default:
-			r.State = "branch_ambiguous"
-			return
+			r.Plugin = TaskBoundCandidate(generation, r.Channel, input.Model)
+			if r.Plugin == "" || len(input.Rules) != 1 {
+				r.State = "branch_ambiguous"
+				return
+			}
 		}
 	} else if !policy.Enabled {
 		r.State = "stopped"
@@ -461,12 +583,16 @@ func CheckTaskPrice(input TaskPriceInput, entry model.ModelPricingEntry) (r Task
 		return
 	}
 	r.Rule = input.Rules[pos]
-	r.PriceHash = TaskDigest(r.Rule.Expr)
+	r.PriceHash = model.TaskPriceHash(r.Rule.Expr)
 	if r.Contracts[branch] == "" {
 		r.State = "invalid_rule"
 		return
 	}
-	if r.Managed && policy.Contract != r.Contracts[branch] {
+	expectedContract := r.Contracts[branch]
+	if policy.GrantRevision > 0 {
+		expectedContract = AutomaticTaskContract(expectedContract)
+	}
+	if r.Managed && policy.Contract != expectedContract {
 		r.State = "verification_required"
 		return
 	}
@@ -505,7 +631,11 @@ func CheckTaskPrice(input TaskPriceInput, entry model.ModelPricingEntry) (r Task
 		return
 	}
 	r.PluginVersion = plugin.Meta.Version
-	r.Protocols = TaskProtocols(plugin.Meta, input.Model)
+	r.Protocols = taskTargetProtocols(TaskProtocols(plugin.Meta, input.Model), TaskTargetProtocol(input))
+	if len(r.Protocols) == 0 {
+		r.State = "protocol_mismatch"
+		return
+	}
 	r.SHA256, err = TaskPluginDigest(plugin)
 	if err != nil {
 		return

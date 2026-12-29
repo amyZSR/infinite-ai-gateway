@@ -36,6 +36,7 @@ export type SecurityProofScope =
   | 'access_token.revoke'
   | 'price_sync.token.generate'
   | 'price_sync.task.approve'
+  | 'price_sync.task.grant'
   | 'account.binding.bind'
   | 'account.binding.unbind'
   | 'account.password.set'
@@ -53,6 +54,10 @@ export type SecurityProofScope =
 export type AdminUserManageAction = 'disable' | 'enable' | 'promote' | 'demote'
 
 export type VerificationOperation =
+  | {
+      scope: 'price_sync.task.grant'
+      context: { action: string; target: string; revision: number }
+    }
   | { scope: 'channel.key.read'; context: { channel_id: number } }
   | {
       scope: 'account.binding.bind'
@@ -94,6 +99,7 @@ export type VerificationOperation =
       scope: Exclude<
         SecurityProofScope,
         | 'channel.key.read'
+        | 'price_sync.task.grant'
         | 'account.binding.bind'
         | 'account.binding.unbind'
         | 'access_token.generate'

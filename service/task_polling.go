@@ -116,6 +116,19 @@ func sweepTimedOutTasks(ctx context.Context) {
 		isLegacy := task.SubmitTime > 0 && task.SubmitTime < model.TaskRefundLegacyCutoff
 
 		oldStatus := task.Status
+		// In-flight tasks submitted before this version have no RequireTerminal flag.
+		if !needsTaskConfirmation(task) && task.PrivateData.Key != "" && task.ChannelId > 0 {
+			ch, err := model.CacheGetChannel(task.ChannelId)
+			if err != nil || ch == nil || ch.Type == constant.ChannelTypeNewAPI {
+				task.PrivateData.RequireTerminal = true
+			}
+		}
+		if needsTaskConfirmation(task) {
+			if err := holdTaskForReconciliation(ctx, task, oldStatus); err != nil {
+				logger.LogError(ctx, common.LogText("task %s reconciliation update failed: %v", task.TaskID, err))
+			}
+			continue
+		}
 		task.Status = model.TaskStatusFailure
 		task.Progress = "100%"
 		task.FinishTime = now
@@ -201,6 +214,12 @@ func RunTaskPollingOnce(ctx context.Context, report func(processed, total int)) 
 		for _, task := range tasks {
 			upstreamID := task.GetUpstreamTaskID()
 			if upstreamID == "" {
+				if needsTaskConfirmation(task) {
+					if err := holdTaskForReconciliation(ctx, task, task.Status); err != nil {
+						logger.LogError(ctx, common.LogText("task %s reconciliation update failed: %v", task.TaskID, err))
+					}
+					continue
+				}
 				// 统计失败的未完成任务
 				nullTaskIds = append(nullTaskIds, task.ID)
 				nullTasks = append(nullTasks, task)
@@ -283,24 +302,7 @@ func updateBatchTasks(ctx context.Context, adaptor BatchTaskPollingAdaptor, chan
 	ch, err := model.CacheGetChannel(channelId)
 	if err != nil {
 		common.SysLog(common.LogText("CacheGetChannel: %v", err))
-		// Collect DB primary key IDs for bulk update (taskIds are upstream IDs, not task_id column values)
-		var failedIDs []int64
-		for _, upstreamID := range taskIds {
-			if t, ok := taskM[upstreamID]; ok {
-				failedIDs = append(failedIDs, t.ID)
-			}
-		}
-		err = model.TaskBulkUpdateByID(failedIDs, map[string]any{
-			"fail_reason": "Failed to get the channel information. Please contact the administrator",
-			"status":      "FAILURE",
-			"progress":    "100%",
-		})
-		if err != nil {
-			common.SysLog(common.LogText("UpdateSunoTask error: %v", err))
-		} else {
-			reportFailedTasks(bulkFailedTasks(taskIds, taskM), "Failed to get the channel information. Please contact the administrator")
-		}
-		return err
+		return handleMissingPollChannel(ctx, channelPollTasks(channelId, taskIds, taskM))
 	}
 	proxy := ch.GetSetting().Proxy
 	baseURL := ch.GetBaseURL()
@@ -326,6 +328,9 @@ func updateBatchTasks(ctx context.Context, adaptor BatchTaskPollingAdaptor, chan
 	var accounts []string
 	batches := make(map[string][]*model.Task)
 	for _, task := range tasks {
+		if ch.Type == constant.ChannelTypeNewAPI {
+			task.PrivateData.RequireTerminal = true
+		}
 		account := task.PrivateData.CredentialAccount
 		if _, ok := batches[account]; !ok {
 			accounts = append(accounts, account)
@@ -380,6 +385,14 @@ func pollTaskBatch(ctx context.Context, adaptor BatchTaskPollingAdaptor, channel
 	for _, task := range tasks {
 		batch[task.GetUpstreamTaskID()] = task
 	}
+	// Missing rows are unknown, even if the rest of the batch succeeded.
+	for id, t := range batch {
+		if needsTaskConfirmation(t) && responseItems[id] == nil {
+			if err := recordPollFailure(ctx, adaptor, t, t.Status, pollClassUnrecognized, resp.StatusCode, "missing batch task"); err != nil {
+				return err
+			}
+		}
+	}
 	for upstreamID, responseItem := range responseItems {
 		if responseItem == nil {
 			continue
@@ -401,13 +414,16 @@ func pollTaskBatch(ctx context.Context, adaptor BatchTaskPollingAdaptor, channel
 			}
 			continue
 		}
-		if httpClass == pollClassOtherClient && isNonTerminalPollStatus(parsedStatus) {
+		if httpClass == pollClassOtherClient && (needsTaskConfirmation(task) || isNonTerminalPollStatus(parsedStatus)) {
 			if err := recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, resp.StatusCode, responseItem.TaskInfo.Reason); err != nil {
 				common.SysLog(common.LogText("UpdateSunoTask task error: %s", err.Error()))
 			}
 			continue
 		}
-		if isNonTerminalPollStatus(parsedStatus) {
+		if snap.Status == model.TaskStatusReconciling {
+			task.FailReason = ""
+		}
+		if isNonTerminalPollStatus(parsedStatus) || snap.Status == model.TaskStatusReconciling {
 			task.PrivateData.PollFailures = 0
 		}
 		if len(responseItem.TaskInfo.PluginState) > 0 {
@@ -503,22 +519,8 @@ func updateVideoTasks(ctx context.Context, platform constant.TaskPlatform, chann
 	}
 	cacheGetChannel, err := model.CacheGetChannel(channelId)
 	if err != nil {
-		// Collect DB primary key IDs for bulk update (taskIds are upstream IDs, not task_id column values)
-		var failedIDs []int64
-		for _, upstreamID := range taskIds {
-			if t, ok := taskM[upstreamID]; ok {
-				failedIDs = append(failedIDs, t.ID)
-			}
-		}
-		errUpdate := model.TaskBulkUpdateByID(failedIDs, map[string]any{
-			"fail_reason": "Failed to get the channel information. Please contact the administrator",
-			"status":      "FAILURE",
-			"progress":    "100%",
-		})
-		if errUpdate != nil {
-			common.SysLog(common.LogText("UpdateVideoTask error: %v", errUpdate))
-		} else {
-			reportFailedTasks(bulkFailedTasks(taskIds, taskM), "Failed to get the channel information. Please contact the administrator")
+		if updateErr := handleMissingPollChannel(ctx, channelPollTasks(channelId, taskIds, taskM)); updateErr != nil {
+			return updateErr
 		}
 		return fmt.Errorf("CacheGetChannel failed: %w", err)
 	}
@@ -573,12 +575,20 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		logger.LogError(ctx, common.LogText("Task %s not found in taskM", taskId))
 		return fmt.Errorf("task %s not found", taskId)
 	}
+	if ch.Type == constant.ChannelTypeNewAPI {
+		task.PrivateData.RequireTerminal = true
+	}
 	key := ch.Key
 
 	privateData := task.PrivateData
-	if receipt := privateData.VideoReceipt; receipt != nil &&
-		(task.ChannelId != ch.Id || ch.Type != constant.ChannelTypeNewAPI || receipt.AddressHash != TaskDigest(strings.TrimRight(baseURL, "/"))) {
-		return errors.New("task video channel changed since submission")
+	if receipt, origin := privateData.VideoReceipt, privateData.SettlementOrigin; receipt != nil || origin != nil {
+		baseHash := TaskDigest(strings.TrimRight(baseURL, "/"))
+		if task.ChannelId != ch.Id || ch.Type != constant.ChannelTypeNewAPI || receipt != nil && receipt.AddressHash != baseHash || origin != nil && origin.ChannelHash != baseHash {
+			if err := holdTaskForReconciliation(ctx, task, task.Status); err != nil {
+				return err
+			}
+			return errors.New("task video channel changed since submission")
+		}
 	}
 	if privateData.Key != "" {
 		key = privateData.Key
@@ -629,22 +639,29 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 
 	logger.LogDebug(ctx, "updateVideoSingleTask taskResult: %+v", taskResult)
 
+	if taskResult == nil || needsTaskConfirmation(task) && taskResult.TaskID != "" && taskResult.TaskID != task.GetUpstreamTaskID() {
+		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, resp.StatusCode, "missing result or mismatched upstream task")
+	}
 	parsedStatus := model.TaskStatus(taskResult.Status)
 	if parsedStatus == model.TaskStatusUnknown || parsedStatus == "" || !knownPollStatus(parsedStatus) {
 		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, resp.StatusCode, unrecognizedPollDetail(taskResult.Reason, responseBody))
 	}
-	if classifyPollHTTP(resp.StatusCode) == pollClassOtherClient && isNonTerminalPollStatus(parsedStatus) {
+	if classifyPollHTTP(resp.StatusCode) == pollClassOtherClient && (needsTaskConfirmation(task) || isNonTerminalPollStatus(parsedStatus)) {
 		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, resp.StatusCode, unrecognizedPollDetail(taskResult.Reason, responseBody))
 	}
 
 	if parsedStatus == model.TaskStatusSuccess && resp.StatusCode/100 == 2 {
 		reconcileTaskVideo(ctx, ch, task, taskResult, responseBody)
+		SealTaskMeasurements(task.PrivateData.SettlementOrigin, taskResult.UsageFacts)
 	}
 	task.Data = redactVideoResponseBody(responseBody)
 	if len(taskResult.PluginState) > 0 {
 		task.PrivateData.PluginState = taskResult.PluginState
 	}
-	if isNonTerminalPollStatus(parsedStatus) {
+	if snap.Status == model.TaskStatusReconciling {
+		task.FailReason = ""
+	}
+	if isNonTerminalPollStatus(parsedStatus) || snap.Status == model.TaskStatusReconciling {
 		task.PrivateData.PollFailures = 0
 	}
 
@@ -738,15 +755,6 @@ func channelPollTasks(channelID int, ids []string, tasks map[string]*model.Task)
 		}
 	}
 	return selected
-}
-
-// bulkFailedTasks are the tasks of upstream ids a bulk update failed.
-func bulkFailedTasks(upstreamIDs []string, tasks map[string]*model.Task) []*model.Task {
-	failed := make([]*model.Task, 0, len(upstreamIDs))
-	for _, upstreamID := range upstreamIDs {
-		failed = append(failed, tasks[upstreamID])
-	}
-	return failed
 }
 
 func redactVideoResponseBody(body []byte) []byte {
@@ -894,8 +902,62 @@ func unrecognizedPollDetail(reason string, body []byte) string {
 	return reason + "; body=" + redacted
 }
 
+func needsTaskConfirmation(task *model.Task) bool {
+	p := task.PrivateData
+	return task.Status == model.TaskStatusReconciling || p.RequireTerminal || p.VideoReceipt != nil || p.SettlementOrigin != nil
+}
+
+// A status endpoint can reject an exhausted token even after a successful
+// generation. Retain the original charge and poll with the same credential.
+// Never settle, report a terminal outcome, or persist the response body here.
+func holdTaskForReconciliation(ctx context.Context, task *model.Task, from model.TaskStatus) error {
+	if from == model.TaskStatusSuccess || from == model.TaskStatusFailure {
+		return nil
+	}
+	task.PrivateData.RequireTerminal = true
+	task.Status = model.TaskStatusReconciling
+	task.UpdatedAt = time.Now().Unix()
+	task.FinishTime = 0
+	task.FailReason = ""
+	if task.Progress == "100%" {
+		task.Progress = taskcommon.ProgressInProgress
+	}
+	won, err := task.UpdateWithStatus(from)
+	if err == nil && won && from != model.TaskStatusReconciling {
+		logger.LogWarn(ctx, common.LogText("task %s awaiting reconciliation on channel %d, charge held until confirmed", task.TaskID, task.ChannelId))
+	}
+	return err
+}
+
+func handleMissingPollChannel(ctx context.Context, tasks []*model.Task) error {
+	for _, t := range tasks {
+		if t == nil {
+			continue
+		}
+		if needsTaskConfirmation(t) {
+			if err := holdTaskForReconciliation(ctx, t, t.Status); err != nil {
+				return err
+			}
+			continue
+		}
+		old := t.Status
+		t.Status, t.Progress, t.FailReason = model.TaskStatusFailure, "100%", "Failed to get the channel information. Please contact the administrator"
+		won, err := t.UpdateWithStatus(old)
+		if err != nil {
+			return err
+		}
+		if won {
+			reportFailedTasks([]*model.Task{t}, t.FailReason)
+		}
+	}
+	return nil
+}
+
 func recordPollFailure(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, fromStatus model.TaskStatus, class string, statusCode int, detail string) error {
 	task.PrivateData.PollFailures++
+	if class == pollClassAuth || classifyPollHTTP(statusCode) == pollClassAuth || fromStatus == model.TaskStatusReconciling {
+		return holdTaskForReconciliation(ctx, task, fromStatus)
+	}
 	// TASK_POLL_MAX_FAILURES <= 0 disables the consecutive-failure cutoff, matching
 	// TASK_TIMEOUT_MINUTES semantics; the 72h sweep (TASK_TIMEOUT_MINUTES default
 	// 4320) remains the only backstop.
@@ -930,6 +992,9 @@ func recordPollFailureForTasks(ctx context.Context, adaptor TaskPollingAdaptor, 
 }
 
 func failTaskFromPoll(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, fromStatus model.TaskStatus, reason string) error {
+	if needsTaskConfirmation(task) {
+		return holdTaskForReconciliation(ctx, task, fromStatus)
+	}
 	now := time.Now().Unix()
 	task.Status = model.TaskStatusFailure
 	task.Progress = taskcommon.ProgressComplete

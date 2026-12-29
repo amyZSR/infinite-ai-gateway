@@ -144,9 +144,10 @@ func GetOptions(c *gin.Context) {
 }
 
 type OptionUpdateRequest struct {
-	TaskRows json.RawMessage `json:"task_rows,omitempty"`
-	Key      string          `json:"key"`
-	Value    any             `json:"value"`
+	TaskCycle bool            `json:"task_cycle,omitempty"`
+	TaskRows  json.RawMessage `json:"task_rows,omitempty"`
+	Key       string          `json:"key"`
+	Value     any             `json:"value"`
 }
 
 func UpdatePasskeyDomains(c *gin.Context) {
@@ -432,7 +433,8 @@ func UpdateOption(c *gin.Context) {
 		common.ApiSuccess(c, change)
 		return
 	}
-	if operation_setting.IsUpstreamPriceSyncConfigOption(option.Key) && !middleware.PriceSyncWriteLocked(c) {
+	// Serialize report replacement with the final grant check and commit.
+	if (operation_setting.IsUpstreamPriceSyncConfigOption(option.Key) || option.Key == operation_setting.UpstreamPriceSyncReportOptionKey) && !middleware.PriceSyncWriteLocked(c) {
 		operation_setting.UpstreamPriceSyncConfigWrites.Lock()
 		defer operation_setting.UpstreamPriceSyncConfigWrites.Unlock()
 	}
@@ -445,10 +447,17 @@ func UpdateOption(c *gin.Context) {
 	switch option.Key {
 	case operation_setting.UpstreamPriceSyncReportOptionKey:
 		err = storeTaskReport(option.Value.(string), option.TaskRows)
+		if err == nil && option.TaskCycle && c.GetBool("price_sync_internal") {
+			scheduleTaskGrants(taskHeader(option.Value.(string)))
+		}
 	case operation_setting.UpstreamPriceSyncChannelsOptionKey:
 		err = model.UpdateOptionsBulk(map[string]string{option.Key: option.Value.(string)})
 	default:
 		err = model.UpdateOption(option.Key, option.Value.(string))
+	}
+	if errors.Is(err, model.ErrPriceSyncCommandBusy) {
+		taskFailure(c, http.StatusConflict, "PRICE_SYNC_COMMAND_BUSY")
+		return
 	}
 	if err != nil {
 		if errors.Is(err, system_setting.ErrPasskeyRPIDInvalid) {

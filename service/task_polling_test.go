@@ -1033,9 +1033,9 @@ func TestUpdateVideoSingleTaskPollClassification(t *testing.T) {
 			wantUnchanged: false,
 		},
 		{
-			name:          "401 increments without changing status",
+			name:          "401 holds charge for confirmation",
 			statusCode:    http.StatusUnauthorized,
-			wantStatus:    model.TaskStatusInProgress,
+			wantStatus:    model.TaskStatusReconciling,
 			wantFailures:  1,
 			wantUnchanged: true,
 		},
@@ -1169,9 +1169,9 @@ func TestUpdateBatchTasksPollClassification(t *testing.T) {
 			wantReason: "Upstream task not found",
 		},
 		{
-			name:         "401 increments every task",
+			name:         "401 holds every task",
 			statusCode:   http.StatusUnauthorized,
-			wantStatus:   model.TaskStatusInProgress,
+			wantStatus:   model.TaskStatusReconciling,
 			wantFailures: 1,
 		},
 		{
@@ -1289,4 +1289,88 @@ func TestTaskReportsOnceAtTheFinalState(t *testing.T) {
 	sweepTimedOutTasks(context.Background())
 	sweepTimedOutTasks(context.Background())
 	assert.Equal(t, []string{"report_once:SUCCESS", "fails:FAILURE", "times_out:FAILURE"}, reported)
+}
+
+func TestTaskReconcilePreservesDebitUntilConfirmed(t *testing.T) {
+	for _, final := range []string{model.TaskStatusSuccess, model.TaskStatusFailure} {
+		t.Run(final, func(t *testing.T) {
+			truncate(t)
+			const uid, tid, cid = 520, 520, 520
+			seedUser(t, uid, 10000)
+			seedToken(t, tid, uid, "sk-example-reconcile", 7000)
+			ch := &model.Channel{Id: cid, Type: constant.ChannelTypeNewAPI, Key: "sk-example", Status: common.ChannelStatusEnabled}
+			task := makeTask(uid, cid, 4000, tid, BillingSourceWallet, 0)
+			task.TaskID = "reconcile-example"
+			task.PrivateData.UpstreamTaskID = "example-upstream"
+			task.SubmitTime = time.Now().Unix() - 5*86400
+			require.NoError(t, model.DB.Create(task).Error)
+			oldLimit, oldTimeout := constant.TaskPollMaxFailures, constant.TaskTimeoutMinutes
+			constant.TaskPollMaxFailures, constant.TaskTimeoutMinutes = 20, 4320
+			t.Cleanup(func() { constant.TaskPollMaxFailures, constant.TaskTimeoutMinutes = oldLimit, oldTimeout })
+			ctx := context.Background()
+			poll := func(current *model.Task, httpCode int, status string) {
+				a := &scriptedPollingAdaptor{statusCode: httpCode, parse: &relaycommon.TaskInfo{Status: status, TaskID: "example-upstream"}}
+				require.NoError(t, updateVideoSingleTask(ctx, a, ch, "example-upstream", map[string]*model.Task{"example-upstream": current}))
+			}
+			reload := func() *model.Task {
+				var got model.Task
+				require.NoError(t, model.DB.First(&got, task.ID).Error)
+				return &got
+			}
+			for i := 0; i < 20; i++ {
+				poll(reload(), 401, model.TaskStatusFailure)
+			}
+			wrong := &scriptedPollingAdaptor{statusCode: 200, parse: &relaycommon.TaskInfo{Status: model.TaskStatusFailure, TaskID: "foreign"}}
+			require.NoError(t, updateVideoSingleTask(ctx, wrong, ch, "example-upstream", map[string]*model.Task{"example-upstream": reload()}))
+			for _, code := range []int{403, 404, 410, 400, 429, 500} {
+				poll(reload(), code, model.TaskStatusFailure)
+			}
+			sweepTimedOutTasks(ctx)
+			held := reload()
+			require.EqualValues(t, model.TaskStatusReconciling, held.Status)
+			require.Zero(t, held.FinishTime)
+			require.Equal(t, 4000, held.Quota)
+			require.Equal(t, 10000, getUserQuota(t, uid))
+			require.Equal(t, 7000, getTokenRemainQuota(t, tid))
+			require.False(t, model.HasUnfinishedSyncTasks())
+			require.Empty(t, model.GetAllUnFinishSyncTasks(1))
+			require.NoError(t, model.DB.Model(task).UpdateColumn("updated_at", time.Now().Unix()-301).Error)
+			require.True(t, model.HasUnfinishedSyncTasks())
+			require.Len(t, model.GetAllUnFinishSyncTasks(1), 1)
+			stale := reload()
+			poll(reload(), 200, final)
+			poll(stale, 200, model.TaskStatusFailure)
+			got := reload()
+			require.EqualValues(t, final, got.Status)
+			refund := 0
+			if final == model.TaskStatusFailure {
+				refund = 4000
+			}
+			require.Equal(t, 4000-refund, got.Quota)
+			require.Equal(t, 10000+refund, getUserQuota(t, uid))
+			require.Equal(t, 7000+refund, getTokenRemainQuota(t, tid))
+		})
+	}
+}
+
+func TestTaskReconcileTimeoutBeforeFirstPoll(t *testing.T) {
+	truncate(t)
+	seedUser(t, 521, 10000)
+	ch := &model.Channel{Id: 521, Name: "sample", Type: constant.ChannelTypeNewAPI, Key: "example", Status: common.ChannelStatusEnabled}
+	require.NoError(t, model.DB.Create(ch).Error)
+	task := makeTask(521, 521, 4000, 0, BillingSourceWallet, 0)
+	task.TaskID = "unconfirmed"
+	task.PrivateData.Key = "example"
+	task.SubmitTime = time.Now().Unix() - 5*86400
+	require.NoError(t, model.DB.Create(task).Error)
+	old := constant.TaskTimeoutMinutes
+	constant.TaskTimeoutMinutes = 4320
+	t.Cleanup(func() { constant.TaskTimeoutMinutes = old })
+	sweepTimedOutTasks(context.Background())
+	var got model.Task
+	require.NoError(t, model.DB.First(&got, task.ID).Error)
+	require.EqualValues(t, model.TaskStatusReconciling, got.Status)
+	require.Equal(t, 4000, got.Quota)
+	require.Equal(t, 10000, getUserQuota(t, 521))
+	require.Empty(t, model.GetTimedOutUnfinishedTasks(time.Now().Unix(), 1))
 }

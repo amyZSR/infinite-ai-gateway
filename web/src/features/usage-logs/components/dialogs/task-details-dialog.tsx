@@ -27,6 +27,7 @@ import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
 import { translateServerText } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
+import { TASK_STATUS } from '../../constants'
 import { taskActionMapper, taskStatusMapper } from '../../lib/mappers'
 import { resolveTaskDetailAccess } from '../../lib/task-details'
 import type { TaskLog } from '../../types'
@@ -115,6 +116,13 @@ export function TaskDetailsDialog(props: TaskDetailsDialogProps) {
       bodyClassName='pr-2 sm:pr-4'
     >
       <div className='space-y-3'>
+        {props.log.status === TASK_STATUS.RECONCILING && (
+          <p className='bg-muted rounded-md p-3 text-sm' role='status'>
+            {t(
+              'The upstream result is unconfirmed. The original charge is on hold. We will retry the status check without resubmitting the task.'
+            )}
+          </p>
+        )}
         <DetailSection label={t('Basic Information')}>
           <DetailRow label={t('Task ID')} value={props.log.task_id} mono />
           <DetailRow label={t('Platform')} value={props.log.platform} mono />

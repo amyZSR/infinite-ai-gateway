@@ -134,7 +134,20 @@ func TestPriceSyncTaskApprovalVerification(t *testing.T) {
 	first := verify()
 	review := accessTokenRequest(router, "PUT", path, browser, first, stale)
 	require.Equal(t, http.StatusConflict, review.Code, review.Body.String())
-	require.Contains(t, review.Body.String(), "TASK_POLICY_CHANGED")
+	require.Contains(t, review.Body.String(), "TASK_REPORT_EXPIRED")
+	// Cross a scheduled check with the same content. This fixture has no
+	// upstream configured, so the live check must still reject the request.
+	t.Run("unchanged batch reaches live checks", func(t *testing.T) {
+		original := common.OptionMap
+		common.OptionMap = map[string]string{}
+		t.Cleanup(func() { common.OptionMap = original })
+		now := time.Now().Unix()
+		common.OptionMap[operation_setting.UpstreamPriceSyncReportOptionKey] = fmt.Sprintf(`{"task_pricing":{"batch":"0123456789abcdef","total":1,"checked_at":%d,"config_revision":"%s","rows":[{}]}}`, now, taskSettingsRevision())
+		body := fmt.Sprintf(`{"upstream_id":"example","group":"demo","model":"example-video","revision":1,"enabled":true,"batch":"0123456789abcdef","checked_at":%d,"channel_id":7,"evidence":"example-review"}`, now-5)
+		result := accessTokenRequest(router, "PUT", path, browser, verify(), body)
+		require.Equal(t, http.StatusConflict, result.Code)
+		require.Contains(t, result.Body.String(), "TASK_CHANNEL_CHANGED")
+	})
 	require.Equal(t, http.StatusForbidden, accessTokenRequest(router, "PUT", path, browser, first, disable).Code)
 	proof := verify()
 	require.Equal(t, http.StatusForbidden, accessTokenRequest(router, "PUT", path, other, proof, disable).Code)
@@ -174,10 +187,10 @@ func TestPriceSyncTaskFromApprovalToPublication(t *testing.T) {
 	require.Equal(t, "plugin_missing", first.State)
 	require.NotNil(t, first.Adapter)
 	p := model.PriceSyncTaskPolicy{Scope: service.TaskScope("demo", "demo", input.Model), UpstreamID: "demo", GroupName: "demo", ModelName: input.Model, Plugin: first.Adapter.Key, Version: first.Adapter.Version, Digest: first.Adapter.Digest, Protocol: first.Adapter.Protocol, AddressHash: service.TaskDigest(address), Contract: first.Contracts[""], Enabled: true, Bind: true, Install: true, Evidence: "fixture"}
-	require.True(t, validSingleReview(first, p))
+	require.Empty(t, singleReviewIssue(first, p))
 	unbound := p
 	unbound.Bind = false
-	assert.False(t, validSingleReview(first, unbound))
+	assert.Equal(t, "TASK_CHANNEL_CHANGED", singleReviewIssue(first, unbound))
 	require.NoError(t, model.SavePriceSyncTaskPolicy(p))
 	prep := check()
 	require.Equal(t, "prepare", prep.State)
@@ -470,13 +483,13 @@ func TestPriceSyncTaskBatchGuards(t *testing.T) {
 		review.Rules = []service.TaskRule{{Mode: rule.Mode, Fields: rule.Fields}}
 		items = append(items, taskBatchApproval{Input: review, Version: entry.Version, PriceHash: r.PriceHash, Policy: model.PriceSyncTaskPolicy{ModelName: name, GroupName: "demo", UpstreamID: "demo", Enabled: true, Plugin: key, Version: r.PluginVersion, Digest: r.SHA256, Contract: r.Contracts[""], Protocol: r.Protocols[0], Evidence: "example-" + name}})
 		approval := items[len(items)-1].Policy
-		require.True(t, validSingleReview(r, approval))
+		require.Empty(t, singleReviewIssue(r, approval))
 		wrongProtocol := approval
 		wrongProtocol.Protocol = "unsupported"
-		assert.False(t, validSingleReview(r, wrongProtocol))
+		assert.Equal(t, "TASK_PLUGIN_CHANGED", singleReviewIssue(r, wrongProtocol))
 		entry.Configured[billing_setting.PluginBillingExprOption] = map[string]any{key: `tier("clip", 4)`}
 		require.False(t, service.CheckTaskPrice(input, entry).PriceCurrent)
-		assert.False(t, validSingleReview(service.CheckTaskPrice(input, entry), approval))
+		assert.Equal(t, "TASK_RULE_CHANGED", singleReviewIssue(service.CheckTaskPrice(input, entry), approval))
 		input.Rules = []service.TaskRule{rule, {Branch: "alternate", Mode: "tiered_expr", Expr: `tier("clip",u("other"))`}}
 		choice := service.CheckTaskPrice(input, entry)
 		require.Equal(t, "branch_ambiguous", choice.State)
@@ -604,6 +617,23 @@ func TestUpdateOptionValidatesUpstreamPriceSyncSettings(t *testing.T) {
 	}
 	assert.JSONEq(t, `[{"channel_id":3,"upstream_group":"GPT-Plus","markup":1}]`, storedOption(t, channelsKey))
 	assert.Equal(t, "604800", storedOption(t, operation_setting.UpstreamPriceSyncFullSecondsOptionKey))
+}
+
+func TestPriceSyncRecheckDoesNotReplacePendingApply(t *testing.T) {
+	setupUpstreamPriceSyncTest(t)
+	const key = operation_setting.UpstreamPriceSyncCommandOptionKey
+	require.NoError(t, model.UpdateOption(key, `{"id":"pending","action":"apply"}`))
+	before := storedOption(t, key)
+	payload, err := common.Marshal(map[string]string{"key": key, "value": `{"id":"recheck","action":"recheck_task"}`})
+	require.NoError(t, err)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(string(payload)))
+	UpdateOption(ctx)
+	require.Equal(t, http.StatusConflict, recorder.Code, recorder.Body.String())
+	require.Contains(t, recorder.Body.String(), "PRICE_SYNC_COMMAND_BUSY")
+	require.Equal(t, before, storedOption(t, key))
+	require.Equal(t, before, common.OptionMap[key])
 }
 
 func TestPriceSyncBindingUsesActualDownstreamGroup(t *testing.T) {
@@ -1250,19 +1280,50 @@ func TestPriceSyncDiagnosticPagesAndApprovalGuards(t *testing.T) {
 	require.True(t, report.matches(batch, now))
 	assert.False(t, report.matches("another-batch", now))
 	assert.False(t, report.matches(batch, now-1))
+	// An intervening scheduled check with identical content permits a
+	// manual review. Grants and automation still require an exact match.
+	require.Empty(t, report.approvalIssue(batch, now))
+	require.Empty(t, report.approvalIssue(batch, now-5))
+	assert.Equal(t, "TASK_REPORT_CHANGED", report.approvalIssue("fedcba9876543210", now-5))
+	assert.Equal(t, "TASK_REPORT_EXPIRED", report.approvalIssue(batch, now-3601))
+	assert.Equal(t, "TASK_REPORT_EXPIRED", report.approvalIssue(batch, now+1))
+	assert.Equal(t, "TASK_REPORT_EXPIRED", header.approvalIssue(batch, now))
+	future := report
+	future.CheckedAt = now + 120
+	assert.Equal(t, "TASK_REPORT_EXPIRED", future.approvalIssue(batch, now))
 	expired := report
 	expired.CheckedAt = now - 3601
 	assert.False(t, expired.matches(batch, expired.CheckedAt))
-	assert.True(t, reviewMatchesReport(report, []service.TaskPriceInput{input}, []model.PriceSyncTaskPolicy{policy}, false))
+	assert.Empty(t, taskReviewIssue(report, []service.TaskPriceInput{input}, []model.PriceSyncTaskPolicy{policy}, false))
 	input.ChannelID = 2
-	assert.False(t, reviewMatchesReport(report, []service.TaskPriceInput{input}, []model.PriceSyncTaskPolicy{policy}, false))
+	assert.Equal(t, "TASK_CHANNEL_CHANGED", taskReviewIssue(report, []service.TaskPriceInput{input}, []model.PriceSyncTaskPolicy{policy}, false))
 	input.ChannelID = 1
 	input.Rules[0].Expr = "new"
-	assert.False(t, reviewMatchesReport(report, []service.TaskPriceInput{input}, []model.PriceSyncTaskPolicy{policy}, false))
+	assert.Equal(t, "TASK_RULE_CHANGED", taskReviewIssue(report, []service.TaskPriceInput{input}, []model.PriceSyncTaskPolicy{policy}, false))
 	report.Stale = true
+	assert.Equal(t, "TASK_REPORT_EXPIRED", report.approvalIssue(batch, now-5))
 	assert.False(t, report.matches(batch, now))
 	common.OptionMap[up] = "[]"
 	assert.False(t, currentTaskReport().matches(batch, now))
+	assert.Equal(t, "TASK_CONFIG_CHANGED", currentTaskReport().approvalIssue(batch, now-5))
+}
+
+func TestPriceSyncApprovalWriteErrors(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{model.ErrModelPricingConflict, http.StatusConflict, "TASK_REVISION_CHANGED"},
+		{fmt.Errorf("private storage detail"), http.StatusServiceUnavailable, "TASK_POLICY_SAVE_FAILED"},
+	} {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		taskPolicyWriteFailure(ctx, tc.err)
+		require.Equal(t, tc.status, recorder.Code)
+		require.Contains(t, recorder.Body.String(), tc.code)
+		require.NotContains(t, recorder.Body.String(), "private storage detail")
+	}
 }
 
 func TestPriceSyncTaskRowsSessionAndPaging(t *testing.T) {

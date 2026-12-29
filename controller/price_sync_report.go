@@ -23,12 +23,13 @@ var taskPages struct {
 }
 
 type taskReportHeader struct {
-	Batch     string            `json:"batch"`
-	Total     int               `json:"total"`
-	CheckedAt int64             `json:"checked_at"`
-	Config    string            `json:"config_revision"`
-	Stale     bool              `json:"stale"`
-	Rows      []json.RawMessage `json:"rows"`
+	FollowVersion int               `json:"follow_version"`
+	Batch         string            `json:"batch"`
+	Total         int               `json:"total"`
+	CheckedAt     int64             `json:"checked_at"`
+	Config        string            `json:"config_revision"`
+	Stale         bool              `json:"stale"`
+	Rows          []json.RawMessage `json:"rows"`
 }
 
 func taskHeader(raw string) taskReportHeader {
@@ -73,9 +74,25 @@ func currentTaskReport() taskReportHeader {
 }
 
 func (r taskReportHeader) matches(batch string, checkedAt int64) bool {
+	return checkedAt == r.CheckedAt && r.approvalIssue(batch, checkedAt) == ""
+}
+
+// A manual review may span a scheduled check. The worker fingerprints the
+// entire report and configuration independently of its timestamp. Require
+// both timestamps to be fresh and never accept an older server snapshot.
+// Automatic grants still require an exact timestamp via matches.
+func (r taskReportHeader) approvalIssue(batch string, checkedAt int64) string {
 	now := time.Now().Unix()
-	return len(batch) == 16 && batch == r.Batch && !r.Stale && len(r.Rows) == r.Total && r.Total > 0 &&
-		r.Config != "" && r.Config == taskSettingsRevision() && checkedAt == r.CheckedAt && checkedAt <= now+60 && now-checkedAt <= 3600
+	switch {
+	case r.Stale || r.Total <= 0 || len(r.Rows) != r.Total || len(r.Batch) != 16 ||
+		checkedAt < now-3600 || checkedAt > r.CheckedAt || r.CheckedAt > now+60:
+		return "TASK_REPORT_EXPIRED"
+	case r.Config == "" || r.Config != taskSettingsRevision():
+		return "TASK_CONFIG_CHANGED"
+	case batch != r.Batch:
+		return "TASK_REPORT_CHANGED"
+	}
+	return ""
 }
 
 func ListTaskPriceRows(c *gin.Context) {

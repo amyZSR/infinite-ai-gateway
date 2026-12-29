@@ -358,6 +358,8 @@ func migrateDB() error {
 		&Task{},
 		&TaskPlugin{},
 		&PriceSyncTaskPolicy{},
+		&PriceSyncTaskGrant{},
+		&PriceSyncTaskDecision{},
 		&Model{},
 		&Vendor{},
 		&PrefillGroup{},

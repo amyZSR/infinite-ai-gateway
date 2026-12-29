@@ -794,6 +794,13 @@ func executeTaskSubmissionWith(
 	task.PrivateData.Execution = service.TaskExecutionSnapshotFromContext(c)
 	task.PrivateData.UpstreamTaskID = result.UpstreamTaskID
 	task.PrivateData.VideoReceipt = result.VideoReceipt
+	task.PrivateData.SettlementOrigin = result.SettlementOrigin
+	if result.Immediate != nil && result.Immediate.Status == model.TaskStatusSuccess {
+		if origin := result.SettlementOrigin; origin != nil && origin.Protocol == "openai_image" && origin.Path == "/v1/images/generations" {
+			origin.ImmediateImage = true
+		}
+		service.SealTaskMeasurements(result.SettlementOrigin, result.Immediate.UsageFacts)
+	}
 	task.PrivateData.BillingSource = relayInfo.BillingSource
 	task.PrivateData.SubscriptionId = relayInfo.SubscriptionId
 	task.PrivateData.TokenId = relayInfo.TokenId

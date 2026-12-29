@@ -66,6 +66,90 @@ type PriceSyncCredentialsResponse = {
 
 // The price sync service's credentials: the console sends them and sees
 // their last characters only.
+
+export type TaskGrantOptions = {
+  install: boolean
+  bind: boolean
+  first_sale: boolean
+  restore: boolean
+}
+export type TaskGrant = TaskGrantOptions & {
+  until_revoked?: boolean
+  follow_ratio?: boolean
+  scope: string
+  upstream_id: string
+  channel_id: number
+  model: string
+  group: string
+  revision: number
+  actor: number
+  expires: number
+  max_change: number
+  status: string
+  decision: string
+  plugin: string
+  plugin_version: string
+  sha256: string
+  source: string
+  protocol: string
+  branch: string
+  evidence_id?: string
+  initially_listed: boolean
+  initially_bound: boolean
+}
+type GrantHistory = {
+  grants: TaskGrant[]
+  events: {
+    id: number
+    scope: string
+    revision: number
+    actor: number
+    at: number
+    result: string
+    evidence_id?: string
+  }[]
+}
+export type GrantSimulation = {
+  grant: TaskGrant
+  stamp?: string
+  reason: string
+  replay: boolean
+  listed: boolean
+  bound: boolean
+  history: boolean
+  price_changed: boolean
+}
+const grantPath = '/api/option/price_sync/task_grants'
+export async function getTaskGrants() {
+  const r = await api.get<{
+    success: boolean
+    message?: string
+    data?: GrantHistory
+  }>(grantPath)
+  return requireServerSuccess(r.data).data ?? { grants: [], events: [] }
+}
+export async function previewTaskGrant(request: Record<string, unknown>) {
+  const r = await api.post<{
+    success: boolean
+    message?: string
+    data?: GrantSimulation
+  }>(grantPath, request)
+  return requireServerSuccess(r.data).data
+}
+export async function saveTaskGrant(
+  request: Record<string, unknown>,
+  proofToken: string
+) {
+  return authResult<{ revision: number }>(
+    api.put(grantPath, request, {
+      ...authRequestOptions,
+      headers: { 'X-Security-Proof': proofToken },
+      singleUseAuthorization: true,
+    }),
+    'Failed to update settings'
+  )
+}
+
 export async function getTaskPolicies() {
   const res = await api.get<{
     success: boolean
@@ -107,7 +191,17 @@ export async function getTaskRows(
   return rows
 }
 
-type TaskPriceComparison = {
+export type TaskPriceComparison = {
+  key?: Pick<TaskPriceRow, 'upstream_id' | 'channel_id' | 'group' | 'model'>
+  fields?: Record<string, { type: string; unit?: string; enum?: string[] }>
+  target_ratio?: number
+  example?: {
+    tier: string
+    base: number
+    upstream: number
+    current?: number
+    projected: number
+  }
   upstream: { branch: string; expr: string }[]
   upstream_ratio: number
   local_ratio?: number
@@ -119,13 +213,16 @@ type TaskPriceComparison = {
 
 export async function compareTaskPrices(
   key: Pick<TaskPriceRow, 'upstream_id' | 'channel_id' | 'group' | 'model'>,
-  signal: AbortSignal
+  signal: AbortSignal,
+  usage?: Record<string, string | number>
 ) {
   const res = await api.post<{
     success: boolean
     message?: string
     data?: TaskPriceComparison
-  }>('/api/option/price_sync/task_compare', key, { signal })
+  }>('/api/option/price_sync/task_compare', usage ? { ...key, usage } : key, {
+    signal,
+  })
   return requireServerSuccess(res.data).data
 }
 
